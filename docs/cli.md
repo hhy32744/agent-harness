@@ -234,6 +234,18 @@ dsh read <url> --max-bytes 4096        # 直读网页不过模型，完全不花
 
 其中 `dsh read` 是纯内核能力，**一次模型都不调用**，验证网络读取时用它是零成本的。
 
+**5. 没有 key 时用 [Agent2API](https://github.com/Qianxia666/Agent2API) 反代。** 它把各类 AI 客户端（WorkBuddy、小浣熊、Trae 等）里已登录账号的额度，包装成本地一个 OpenAI 兼容网关，这样不必自己充值也能调模型。本项目因为支持任意 OpenAI 兼容端点，**填一个 base_url 就能接上**：
+
+```bash
+# 启动 Agent2API 后，它默认监听 http://127.0.0.1:3065
+# 把 dsh 的端点指过去，api_key 随便填（网关未开鉴权时不校验）
+DSH_BASE_URL="http://127.0.0.1:3065/v1" DSH_API_KEY="sk-local" dsh prompt "你好"
+# 或用命令行参数（等价）
+dsh prompt "你好" --base-url http://127.0.0.1:3065/v1
+```
+
+配合 `--model` 选 Agent2API 里配置好的模型即可。同理，任何 OpenAI 兼容的中转 / 反代服务（one-api、new-api 等）都能用 `--base-url` 或 `DSH_BASE_URL` 接入 —— 内核不关心端点是谁，只认 `/v1/chat/completions` 协议。
+
 > 价格参考（2026-11，公开资料，以官方账单为准）：Flash 系列约 ¥0.8/百万输入、¥2/百万输出，Plus 系列约 ¥0.96–4.8/百万输入、¥2.4–4.8/百万输出；Batch 调用通常半价。免费额度本身不区分模型档位。
 
 ## 11b. `dsh tui`：终端交互界面

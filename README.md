@@ -74,6 +74,8 @@ npm run demo      # 离线端到端闭环：脚本模型 + 本地 mock 站点
 DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 ```
 
+没有 key 也可以用 [Agent2API](https://github.com/Qianxia666/Agent2API) 等反代：把 `DSH_BASE_URL` 指到本地网关（如 `http://127.0.0.1:3065/v1`）即可，`api_key` 随便填。详见 [省钱指南](docs/cli.md#11-省钱指南学生党)。
+
 <details>
 <summary><b>全部命令</b></summary>
 
