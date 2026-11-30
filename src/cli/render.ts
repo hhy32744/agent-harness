@@ -142,6 +142,14 @@ function summarizeResult(name: string, preview: string): string {
       const count = Number((json as { count?: unknown }).count ?? 0);
       return `抽取 ${count} 条链接`;
     }
+    case "extract_images": {
+      const count = Number((json as { count?: unknown }).count ?? 0);
+      const images = (json as { images?: unknown }).images;
+      const first = Array.isArray(images) && images.length > 0
+        ? String((images[0] as { url?: unknown })?.url ?? "").slice(0, 60)
+        : "";
+      return first ? `提取 ${count} 张图，首张 ${first}` : `提取 ${count} 张图`;
+    }
     case "save_markdown": {
       const j = json as { path?: unknown; bytes?: unknown };
       const bytes = typeof j.bytes === "number" ? `${j.bytes} 字节` : "";

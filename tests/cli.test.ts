@@ -176,7 +176,7 @@ test("配置优先级：命令行 > DSH_* > DEEPSEEK_* > 默认", () => {
   assert.equal(config.apiKey, "k-dsh");
   assert.equal(config.model, "deepseek-reasoner");
   assert.equal(config.baseUrl, "https://api.deepseek.com");
-  assert.deepEqual(config.tools, ["web_search", "fetch_url", "extract_links", "save_markdown"]);
+  assert.deepEqual(config.tools, ["web_search", "fetch_url", "extract_links", "extract_images", "save_markdown"]);
 
   const overridden = resolveConfig({ hosts: [], json: false, quiet: false, model: "cli-model" }, env);
   assert.equal(overridden.model, "cli-model");

@@ -130,6 +130,131 @@ export const extractLinksTool: ToolDefinition = {
   },
 };
 
+/**
+ * 从网页里直接提取图片链接：抓页面 → 解析 <img> → 拼绝对 URL。
+ * 解决「用户要图片直链、模型却绕去查 API 或纠结词条名」的问题——一步到位。
+ */
+export const extractImagesTool: ToolDefinition = {
+  name: "extract_images",
+  description:
+    "抓取一个网页并提取其中的图片直链，返回 JSON：{count,images:[{url,alt,width,height}]}。" +
+    "url 是可直接打开的完整图片地址（相对路径会自动补全）。适用于「从某个页面找出图片链接」的任务。",
+  parameters: {
+    type: "object",
+    properties: {
+      url: { type: "string", description: "要提取图片的网页地址，例如 https://zh.moegirl.org.cn/ChatGPT" },
+      limit: { type: "number", description: "最多返回多少张图，默认 20，最大 50" },
+    },
+    required: ["url"],
+    additionalProperties: false,
+  },
+  async run(input, ctx) {
+    const rawUrl = str(input, "url");
+    const verdict = ctx.scope.canFetchUrl(rawUrl);
+    if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
+
+    const limit = Math.min(num(input, "limit", 20), 50);
+    const started = Date.now();
+    const resp = await fetch(rawUrl, {
+      headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
+      signal: ctx.signal,
+      redirect: "follow",
+    });
+
+    const finalUrl = new URL(resp.url || rawUrl);
+    const finalVerdict = ctx.scope.canFetchUrl(finalUrl.toString());
+    if (!finalVerdict.allowed) {
+      return { content: `[scope] 重定向到 ${finalUrl.hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
+    }
+
+    if (!resp.ok) {
+      return {
+        content: JSON.stringify({ url: finalUrl.toString(), status: resp.status, count: 0, images: [], hint: `抓取失败（HTTP ${resp.status}）` }),
+        isError: true,
+      };
+    }
+
+    const html = await resp.text();
+    const images = extractImages(html, finalUrl, limit);
+    ctx.logger("images.done", { url: finalUrl.toString(), count: images.length, ms: Date.now() - started });
+
+    return {
+      content: JSON.stringify({ url: finalUrl.toString(), count: images.length, images }),
+    };
+  },
+};
+
+/** 从 HTML 提取 <img> 的直链；优先正文大图，跳过图标/像素图 */
+function extractImages(html: string, baseUrl: URL, limit: number): Array<{ url: string; alt: string; width: number; height: number }> {
+  const out: Array<{ url: string; alt: string; width: number; height: number }> = [];
+  const seen = new Set<string>();
+  // 同时支持单双引号、src 顺序不固定
+  const re = /<img\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) !== null && out.length < limit) {
+    const tag = m[0]!;
+    const src = attrOf(tag, "src");
+    if (!src) continue;
+    const abs = toAbsolute(src, baseUrl);
+    if (!abs || seen.has(abs)) continue;
+    seen.add(abs);
+
+    const alt = decodeHtmlEntities(attrOf(tag, "alt") ?? "");
+    // 萌娘百科正文图带 data-file-width；普通图退到 width/height 属性
+    const w = intOf(attrOf(tag, "data-file-width")) || intOf(attrOf(tag, "width"));
+    const h = intOf(attrOf(tag, "data-file-height")) || intOf(attrOf(tag, "height"));
+
+    // 跳过明显的 1×1 追踪像素与极小图标
+    if ((w && w <= 2) || (h && h <= 2)) continue;
+    if (w && h && w * h <= 0) continue;
+
+    out.push({ url: abs, alt, width: w ?? 0, height: h ?? 0 });
+  }
+  return out;
+}
+
+/** 从一段 <img ...> 里取某个属性值（属性名大小写不敏感） */
+function attrOf(tag: string, name: string): string | undefined {
+  const re = new RegExp(`${name}\\s*=\\s*["']([^"']*)["']`, "i");
+  return re.exec(tag)?.[1];
+}
+
+function toAbsolute(src: string, base: URL): string | undefined {
+  try {
+    const u = new URL(src, base);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+    // 萌娘百科 Storage 服务在 path 上带 `!/fw/N` 缩放后缀；去掉它拿原图直链，
+    // 让用户打开链接就直接看到清晰大图，而不是小缩略图。
+    if (u.hostname.endsWith(".moegirl.org.cn") || u.hostname.includes("storage.moegirl")) {
+      const cleaned = u.pathname.replace(/!\/fw\/\d+$/, "").replace(/!\/.*$/, "");
+      u.pathname = cleaned;
+      u.search = "";
+    }
+    return u.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function intOf(s: string | undefined): number | undefined {
+  if (!s) return undefined;
+  const n = parseInt(s, 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (whole, name: string) => {
+    const code = name.startsWith("#x")
+      ? parseInt(name.slice(2), 16)
+      : name.startsWith("#")
+        ? parseInt(name.slice(1), 10)
+        : NaN;
+    if (!Number.isNaN(code)) return String.fromCodePoint(code);
+    const map: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+    return map[name.toLowerCase()] ?? whole;
+  });
+}
+
 /** 把整理好的 Markdown 写进 out/ 目录（限制在 rootDir 内，防目录穿越） */
 export const saveMarkdownTool: ToolDefinition = {
   name: "save_markdown",
@@ -159,4 +284,4 @@ export const saveMarkdownTool: ToolDefinition = {
   },
 };
 
-export const webTools: ToolDefinition[] = [fetchUrlTool, extractLinksTool, saveMarkdownTool];
+export const webTools: ToolDefinition[] = [fetchUrlTool, extractLinksTool, extractImagesTool, saveMarkdownTool];
