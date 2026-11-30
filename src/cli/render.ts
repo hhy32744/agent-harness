@@ -106,6 +106,73 @@ function displayToolName(name: string): string {
 }
 
 /**
+ * 从工具返回的 JSON 内容里抽取一句可读摘要，把「959 字」变成「搜到 5 条：…」。
+ * 只做展示，不改动任何内核数据；解析失败就回退到原始 preview。
+ */
+function summarizeResult(name: string, preview: string): string {
+  if (!preview) return "";
+  const json = safeParseJson(preview);
+  if (!json) return cleanText(preview).slice(0, 80);
+
+  switch (name) {
+    case "web_search": {
+      const count = Number((json as { count?: unknown }).count ?? 0);
+      const results = (json as { results?: unknown }).results;
+      const titles = Array.isArray(results)
+        ? results
+            .slice(0, 5)
+            .map((r) => (r && typeof r === "object" ? String((r as { title?: unknown }).title ?? "") : ""))
+            .filter(Boolean)
+        : [];
+      if (titles.length === 0) return `0 条结果`;
+      const shown = titles.length;
+      const more = count > shown ? `，共 ${count} 条` : "";
+      return `搜到 ${count} 条${more}：${titles.join(" · ")}`;
+    }
+    case "fetch_url": {
+      const j = json as { url?: unknown; status?: unknown; bytes?: unknown; statusText?: unknown };
+      const host = typeof j.url === "string" ? safeHost(j.url) : "";
+      if (typeof j.status === "number" && j.status >= 400) {
+        return `HTTP ${j.status}${j.statusText ? ` ${j.statusText}` : ""}${host ? ` · ${host}` : ""}`;
+      }
+      const bytes = typeof j.bytes === "number" ? `${j.bytes} 字节` : "";
+      return `已抓取${host ? ` ${host}` : ""}${j.status ? `（${j.status}）` : ""}${bytes ? `，${bytes}` : ""}`;
+    }
+    case "extract_links": {
+      const count = Number((json as { count?: unknown }).count ?? 0);
+      return `抽取 ${count} 条链接`;
+    }
+    case "save_markdown": {
+      const j = json as { path?: unknown; bytes?: unknown };
+      const bytes = typeof j.bytes === "number" ? `${j.bytes} 字节` : "";
+      return `已保存 ${String(j.path ?? "")}${bytes ? `（${bytes}）` : ""}`;
+    }
+    default:
+      return cleanText(preview).slice(0, 80);
+  }
+}
+
+function safeParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
+}
+
+function cleanText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
  * 彩色事件渲染：与纯文本版同一份事实，只换呈现。
  * 用缩进 + 符号 + 颜色区分层级：会话/轮次/工具调用/工具结果一目了然。
  */
@@ -132,7 +199,10 @@ export function formatEventColor(event: SessionEvent, p: Palette): string | null
     case "tool.result": {
       const bad = event.data.isError;
       const badge = bad ? p.red("✗ 失败") : p.green("✓ 完成");
-      return `    ${p.dim("└─")} ${badge}  ${p.gray(`(${String(event.data.chars)} 字`)}${p.gray(")")}`;
+      const chars = String(event.data.chars);
+      const summary = summarizeResult(String(event.data.name ?? ""), String(event.data.preview ?? ""));
+      const meta = summary ? `  ${p.gray(summary)}` : `  ${p.gray(`(${chars} 字)`)}`;
+      return `    ${p.dim("└─")} ${badge}  ${p.dim(chars + " 字")}${meta}`;
     }
     case "tool.note": {
       const detail = event.data.detail === undefined ? "" : ` ${JSON.stringify(event.data.detail).slice(0, 120)}`;
