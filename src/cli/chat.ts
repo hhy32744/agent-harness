@@ -15,7 +15,15 @@ import { buildSystemPrompt } from "../system-prompt";
 import { ToolRegistry } from "../tools/registry";
 import type { ToolDefinition, ToolSpec } from "../tools/types";
 import { describeError } from "../types";
-import { formatEvent, formatSummary } from "./render";
+import {
+  ANSI_PALETTE,
+  PLAIN_PALETTE,
+  formatEvent,
+  formatEventColor,
+  formatSummary,
+  formatSummaryColor,
+  type Palette,
+} from "./render";
 
 export interface ChatIO {
   /** 返回 null 表示输入结束（EOF / 流关闭） */
@@ -55,6 +63,9 @@ const COMMANDS: Array<[string, string]> = [
 export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
   const { io, llm, scope } = opts;
   const verbose = opts.verbose !== false;
+  // 只有真正连到终端（且支持颜色）时才上色；管道 / 重定向 / IDE 输出面板保持纯文本
+  const color = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+  const p: Palette = color ? ANSI_PALETTE : PLAIN_PALETTE;
   const registry = new ToolRegistry().register(...opts.tools);
   const specs = registry.specs();
   const systemPrompt = buildSystemPrompt({ role: opts.role, tools: specs, scope, extraRules: opts.extraRules });
@@ -71,7 +82,7 @@ export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
   const emit = (event: SessionEvent): void => {
     opts.onEvent?.(event);
     if (!verbose) return;
-    const line = formatEvent(event);
+    const line = color ? formatEventColor(event, p) : formatEvent(event);
     if (line) io.print(line);
   };
 
@@ -86,7 +97,7 @@ export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
 
   startSession();
   io.print("");
-  io.print("输入任务开始对话；/help 查看命令，/exit 退出。");
+  io.print(color ? `${p.gray("输入任务开始对话；")}${p.bold("/help")}${p.gray(" 查看命令，")}${p.bold("/exit")}${p.gray(" 退出。")}` : "输入任务开始对话；/help 查看命令，/exit 退出。");
   io.print("");
 
   for (;;) {
@@ -130,8 +141,13 @@ export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
     try {
       const result = await runAgentLoop({ llm, registry, session, scope, onEvent: emit });
       io.print("");
-      io.print(result.text || "（模型没有给出文本答复）");
-      io.print(formatSummary(result, Date.now() - started));
+      if (color) {
+        io.print(`${p.bold("◆ 最终答复")}`);
+        io.print(result.text || p.gray("（模型没有给出文本答复）"));
+      } else {
+        io.print(result.text || "（模型没有给出文本答复）");
+      }
+      io.print(color ? formatSummaryColor(result, Date.now() - started, p) : formatSummary(result, Date.now() - started));
       io.print("");
     } catch (err) {
       // runAgentLoop 内部已经兜住了常规错误，能走到这里说明是意外
