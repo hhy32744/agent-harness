@@ -44,10 +44,10 @@ test("PresetManager 默认带 3 个内置预设，按 order 排序", () => {
 });
 
 test("工具策略：all 返回 undefined；whitelist/exclude 正确过滤", () => {
-  const universe = ["web_search", "fetch_url", "extract_links", "save_markdown"];
+  const universe = ["web_search", "web_fetch", "extract_links", "save_markdown"];
   assert.equal(applyToolPolicy({ mode: "all", names: [] }, universe), undefined);
   assert.deepEqual(applyToolPolicy({ mode: "whitelist", names: ["web_search", "not_exist"] }, universe), ["web_search"]);
-  assert.deepEqual(applyToolPolicy({ mode: "exclude", names: ["save_markdown"] }, universe), ["web_search", "fetch_url", "extract_links"]);
+  assert.deepEqual(applyToolPolicy({ mode: "exclude", names: ["save_markdown"] }, universe), ["web_search", "web_fetch", "extract_links"]);
 });
 
 test("空白名单归一为全量（与 DSH 行为一致）", () => {
@@ -63,7 +63,7 @@ test("预设的 upsert/duplicate/启停/两步删除", () => {
     enabled: true,
     order: 50,
     role: "测试助手",
-    tools: { mode: "whitelist", names: ["fetch_url"] },
+    tools: { mode: "whitelist", names: ["web_fetch"] },
     scope: { maxTurns: 3 },
     extraRules: ["只答是或否"],
   });
@@ -103,7 +103,7 @@ test("activate / use：禁用项不能激活；active 自动回退到第一个�
 
 test("resolve：输出人设/工具名/scope 覆盖/额外规则", () => {
   const m = new PresetManager();
-  const r = m.resolve({ id: "builtin:search-only", universe: ["web_search", "fetch_url"] });
+  const r = m.resolve({ id: "builtin:search-only", universe: ["web_search", "web_fetch"] });
   assert.equal(r?.role, "网页搜索助手，只返回候选链接与摘要，不抓取正文");
   assert.deepEqual(r?.toolNames, ["web_search"]);
   assert.equal(r?.scope.maxTurns, 4);
@@ -166,8 +166,8 @@ test("resolveConfig：--preset 覆盖默认工具/角色/预算，命令行显�
   assert.match(cfg.role!, /只返回候选链接/);
   assert.equal(cfg.preset?.id, "builtin:search-only");
 
-  const cfg2 = resolveConfig({ ...base, preset: "builtin:search-only", tools: ["fetch_url"], maxTurns: 2, role: "自定义" }, baseEnv());
-  assert.deepEqual(cfg2.tools, ["fetch_url"]);
+  const cfg2 = resolveConfig({ ...base, preset: "builtin:search-only", tools: ["web_fetch"], maxTurns: 2, role: "自定义" }, baseEnv());
+  assert.deepEqual(cfg2.tools, ["web_fetch"]);
   assert.equal(cfg2.maxTurns, 2);
   assert.equal(cfg2.role, "自定义");
 });

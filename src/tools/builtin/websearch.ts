@@ -1,13 +1,13 @@
 /**
  * web_search：给 agent 一个"先搜再抓"的入口。
  *
- * 为什么需要它：crawler 的 fetch_url 只能抓已知 URL。要回答"帮我查 X 的最新资料"
+ * 为什么需要它：crawler 的 web_fetch 只能抓已知 URL。要回答"帮我查 X 的最新资料"
  * 这类任务，模型必须先拿到候选链接，否则只能瞎猜域名。
  *
  * 与 scope 的关系（重要）：
  *   - 搜索请求固定发往**配置的搜索端点**，URL 不由模型控制，因此不走抓取主机白名单；
  *   - 但工具本身仍受 scope 的工具白名单约束（不想让它联网就把 web_search 从 allowedTools 里去掉）；
- *   - 搜索结果里的真实页面依旧要用 fetch_url 抓，那一步照常受主机白名单限制。
+ *   - 搜索结果里的真实页面依旧要用 web_fetch 抓，那一步照常受主机白名单限制。
  *
  * 后端（provider）：
  *   - html（默认）：请求搜索页 HTML 再用正则抽取，零依赖；默认必应（国内可直连），
@@ -205,7 +205,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
     name: "web_search",
     description:
       "用关键词搜索网页，返回 JSON：{query,count,results:[{title,url,snippet}]}。" +
-      "只拿候选链接和摘要；要读正文请再用 fetch_url 抓具体 URL（那一步受主机白名单约束）。",
+      "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
     parameters: {
       type: "object",
       properties: {

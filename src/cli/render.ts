@@ -129,7 +129,7 @@ function summarizeResult(name: string, preview: string): string {
       const more = count > shown ? `，共 ${count} 条` : "";
       return `搜到 ${count} 条${more}：${titles.join(" · ")}`;
     }
-    case "fetch_url": {
+    case "web_fetch": {
       const j = json as { url?: unknown; status?: unknown; bytes?: unknown; statusText?: unknown };
       const host = typeof j.url === "string" ? safeHost(j.url) : "";
       if (typeof j.status === "number" && j.status >= 400) {

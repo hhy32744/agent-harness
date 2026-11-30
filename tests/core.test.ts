@@ -92,7 +92,7 @@ test("scope 白名单拒绝时工具根本不执行", async () => {
     llm,
     registry,
     session,
-    scope: baseScope({ allowedTools: ["fetch_url"] }),
+    scope: baseScope({ allowedTools: ["web_fetch"] }),
   });
 
   assert.deepEqual(seen, []);
@@ -215,14 +215,14 @@ test("runAgent 自动注入 system prompt，且能统计事件", async () => {
   assert.ok(session.events.some((e) => e.type === "user.message"));
 });
 
-test("fetch_url 拒绝白名单外主机，且不出网", async () => {
+test("web_fetch 拒绝白名单外主机，且不出网", async () => {
   const s = await getSite();
   const session = new Session();
   const registry = new ToolRegistry().register(...webTools);
   const scope = Scope.crawler([new URL(s.baseUrl).hostname]);
 
   const msg = await registry.invoke(
-    { id: "c1", name: "fetch_url", args: { url: "https://example.com/" } },
+    { id: "c1", name: "web_fetch", args: { url: "https://example.com/" } },
     { scope, sessionId: session.id, logger: () => {} },
   );
 
@@ -230,14 +230,14 @@ test("fetch_url 拒绝白名单外主机，且不出网", async () => {
   assert.match(msg.content, /不在抓取白名单/);
 });
 
-test("fetch_url 抓取首页成功，extract_links 能抽出站内链接", async () => {
+test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async () => {
   const s = await getSite();
   const session = new Session();
   const registry = new ToolRegistry().register(...webTools);
   const scope = Scope.crawler([new URL(s.baseUrl).hostname]);
 
   const fetched = await registry.invoke(
-    { id: "c1", name: "fetch_url", args: { url: s.baseUrl } },
+    { id: "c1", name: "web_fetch", args: { url: s.baseUrl } },
     { scope, sessionId: session.id, logger: () => {} },
   );
   assert.equal(fetched.isError, false);

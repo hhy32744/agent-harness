@@ -37,7 +37,7 @@ export function buildSystemPrompt(opts: SystemPromptOptions): string {
     "4. 不要在答复里伪造你没有真正抓取到的数据。",
     "5. 只要已拿到能回答问题的信息，就**立刻给出最终答复**，不要为了追求全面而反复搜索。",
     "6. 搜索最多 2 次；2 次之后无论结果如何都必须作答，直接用摘要里的信息回答。",
-    "7. 抓取（fetch_url）失败时不要反复换 URL 重试，改用已有信息回答。",
+    "7. 抓取（web_fetch）失败时不要反复换 URL 重试，改用已有信息回答。",
     "",
     "## 边界",
     allowHosts

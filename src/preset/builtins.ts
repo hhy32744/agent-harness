@@ -8,7 +8,7 @@ export const BUILTIN_PRESETS: readonly Preset[] = [
   {
     id: "builtin:web",
     name: "网页检索",
-    description: "默认预设：先搜再抓，完整四件套（web_search / fetch_url / extract_links / save_markdown）",
+    description: "默认预设：先搜再抓，完整四件套（web_search / web_fetch / extract_links / save_markdown）",
     enabled: true,
     order: 10,
     role: "网页检索与信息抽取助手",
@@ -36,7 +36,7 @@ export const BUILTIN_PRESETS: readonly Preset[] = [
     enabled: true,
     order: 30,
     role: "网页精读助手，按给定 URL 抓取并抽取正文",
-    tools: { mode: "whitelist", names: ["fetch_url", "extract_links"] },
+    tools: { mode: "whitelist", names: ["web_fetch", "extract_links"] },
     scope: { maxTurns: 6, maxToolCalls: 8 },
     extraRules: [],
     builtin: true,

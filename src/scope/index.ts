@@ -49,7 +49,7 @@ export class Scope {
   /** 爬虫场景的预设：只允许抓白名单域名 + 三个抓取类工具 */
   static crawler(hosts: string[], overrides: Partial<ScopePolicy> = {}): Scope {
     return new Scope({
-      allowedTools: ["fetch_url", "extract_links", "save_markdown"],
+      allowedTools: ["web_fetch", "extract_links", "save_markdown"],
       allowedHosts: hosts,
       maxTurns: 4,
       maxToolCalls: 12,

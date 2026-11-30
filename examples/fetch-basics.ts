@@ -1,7 +1,7 @@
 /**
  * 底层抓取能力自检：本地 mock 站点 + Node 内置 fetch。
  *
- * 不连外网、不需要 API key，用来验证内核 `fetch_url` 工具所依赖的运行时事实：
+ * 不连外网、不需要 API key，用来验证内核 `web_fetch` 工具所依赖的运行时事实：
  * 响应头/响应体的两段式读取、4xx 不 reject、AbortController 超时、JSON 泛型解析、
  * 串行与并发的 I/O 等待差异。
  *
@@ -137,7 +137,7 @@ async function sceneStatus(base: string): Promise<void> {
   section("2 / 4xx 不会让 fetch reject");
   const raw = await fetchRaw(`${base}/missing`);
   console.log(`fetch 正常兑现，status=${raw.status}，response.ok=${raw.ok}`);
-  console.log("→ 必须自己判断 ok，内核 fetch_url 用 isError: !resp.ok 把它变成错误消息");
+  console.log("→ 必须自己判断 ok，内核 web_fetch 用 isError: !resp.ok 把它变成错误消息");
 }
 
 async function sceneTimeout(base: string): Promise<void> {

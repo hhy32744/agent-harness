@@ -25,7 +25,7 @@ tests/     ─┘
 | --- | --- | --- |
 | 消息协议 | `src/types.ts` | `system / user / assistant / tool` 四类消息、`ToolCall`、`TokenUsage`、错误描述 |
 | LLM 适配 | `src/llm/` | `LLMClient` 接口；OpenAI 兼容实现（DeepSeek）与离线脚本模型 `ScriptedLLM` |
-| 工具 | `src/tools/` | `ToolRegistry` 注册与执行；内置 `web_search`（必应 HTML / Tavily JSON 双后端 + 缓存）/ `fetch_url` / `extract_links` / `save_markdown` |
+| 工具 | `src/tools/` | `ToolRegistry` 注册与执行；内置 `web_search`（必应 HTML / Tavily JSON 双后端 + 缓存）/ `web_fetch` / `extract_links` / `save_markdown` |
 | 预设插件 | `src/preset/` | `PresetManager`：人设 + 工具策略 + 作用域覆盖 + 元信息打成配置包；启停 / 导入导出 / 原子持久化，参照 DSH preset 机制 |
 | 会话 | `src/session/` | 消息流 `messages`、事件日志 `events`、快照与 `fork` |
 | 作用域 | `src/scope/` | 工具白名单、域名白名单、轮次 / 次数 / 超时 / 输出长度预算 |
@@ -70,7 +70,7 @@ flowchart TD
 
 ### 4.2 作用域前置 + 重定向二次校验
 
-`Scope` 在工具执行前判定工具名与主机白名单。`fetch_url` 还会在跟随重定向后再次校验**最终主机**，避免用 302 绕过白名单。工具本身也做防御：`save_markdown` 用 `resolve` 把目标路径限制在 `out/` 内，防目录穿越。
+`Scope` 在工具执行前判定工具名与主机白名单。`web_fetch` 还会在跟随重定向后再次校验**最终主机**，避免用 302 绕过白名单。工具本身也做防御：`save_markdown` 用 `resolve` 把目标路径限制在 `out/` 内，防目录穿越。
 
 ### 4.3 消息流与事件日志分离
 

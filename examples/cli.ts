@@ -44,13 +44,13 @@ function buildScript(baseUrl: string): ScriptedLLM {
     () => ({
       role: "assistant",
       content: "先抓首页，看看有哪些可用的入口链接。",
-      toolCalls: [{ id: "call_fetch_home", name: "fetch_url", args: { url: baseUrl } }],
+      toolCalls: [{ id: "call_fetch_home", name: "web_fetch", args: { url: baseUrl } }],
     }),
     // 第 2 轮：故意越界，验证 scope 真的能挡住
     () => ({
       role: "assistant",
       content: "顺手试试白名单外的站点，确认边界是否生效。",
-      toolCalls: [{ id: "call_fetch_outside", name: "fetch_url", args: { url: "https://example.com/" } }],
+      toolCalls: [{ id: "call_fetch_outside", name: "web_fetch", args: { url: "https://example.com/" } }],
     }),
     // 第 3 轮：从首页 HTML 抽链接
     (req) => {
@@ -72,7 +72,7 @@ function buildScript(baseUrl: string): ScriptedLLM {
       return {
         role: "assistant",
         content: `抓取第一篇：${first.text}`,
-        toolCalls: [{ id: "call_fetch_article", name: "fetch_url", args: { url: first.url } }],
+        toolCalls: [{ id: "call_fetch_article", name: "web_fetch", args: { url: first.url } }],
       };
     },
     // 第 5 轮：把结果落盘

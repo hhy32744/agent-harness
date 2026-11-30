@@ -5,7 +5,7 @@
 
 ## 为什么需要这份说明
 
-内核的 `fetch_url` 工具只有几十行，但它把下面这些运行时事实全部压进了返回值里。要改工具、调超时、排查抓取异常，先得知道底层是什么行为。
+内核的 `web_fetch` 工具只有几十行，但它把下面这些运行时事实全部压进了返回值里。要改工具、调超时、排查抓取异常，先得知道底层是什么行为。
 
 ## 六条运行时事实
 
@@ -13,7 +13,7 @@
 | --- | --- | --- |
 | 1 | Node 18 起 `fetch` 内置（基于 undici），无需 `node-fetch` | 项目可以做到零第三方运行时依赖 |
 | 2 | `await fetch()` 兑现只代表**响应头到达**，正文还在传输；要再 `await resp.text() / arrayBuffer()` | 超时计时应覆盖两段，不能只算第一次 await |
-| 3 | `resp.ok` 只对 2xx 为 true，**4xx / 5xx 不会 reject** | `fetch_url` 用 `isError: !resp.ok` 把 HTTP 错误变成模型能读懂的 tool 消息 |
+| 3 | `resp.ok` 只对 2xx 为 true，**4xx / 5xx 不会 reject** | `web_fetch` 用 `isError: !resp.ok` 把 HTTP 错误变成模型能读懂的 tool 消息 |
 | 4 | `AbortController` 是 fetch 唯一的取消入口，超时后 `abort()` 产生 `AbortError` | 工具能拿到 `ctx.signal`；但卡死的工具可能不理会它，所以 `agent-loop` 另外用 `Promise.race` 兜底 |
 | 5 | 默认跟随重定向，最终地址在 `resp.url` | 白名单必须在跳转后**二次校验**，否则 302 可以绕过 `Scope` |
 | 6 | 单线程 + 非阻塞 I/O，`await` 不阻塞主线程 | 串行时等待累加，并发时等待重叠；批量抓取应并发，但要用预算约束总量 |

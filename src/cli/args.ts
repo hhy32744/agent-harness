@@ -4,7 +4,7 @@
  * 支持的命令：
  *   dsh                              启动交互式聊天
  *   dsh prompt <任务文本>            启动一个非交互任务
- *   dsh read <url>                   直接调用 fetch_url 读一个页面（不需要模型 key）
+ *   dsh read <url>                   直接调用 web_fetch 读一个页面（不需要模型 key）
  *   dsh doctor                       环境与配置检查
  *   dsh remote <host> --prompt <文本> 在远端起一个任务，跑完把结果带回来
  */
@@ -24,7 +24,7 @@ export interface RunOptions {
   baseUrl?: string;
   /** 抓取主机白名单；空数组表示不限制 */
   hosts: string[];
-  /** 覆盖工具集，例如 "web_search,fetch_url" */
+  /** 覆盖工具集，例如 "web_search,web_fetch" */
   tools?: string[];
   maxTurns?: number;
   maxToolCalls?: number;
@@ -314,7 +314,7 @@ read 专用参数：
   --base-url <url>        OpenAI 兼容端点，默认 https://api.deepseek.com
                           （只设 DASHSCOPE_API_KEY 时默认阿里云兼容端点）
   --allow-host <hosts>    抓取主机白名单，逗号分隔，支持 *.example.com；不填则不限
-  --tools <names>         限定可用工具，默认 web_search,fetch_url,extract_links,save_markdown
+  --tools <names>         限定可用工具，默认 web_search,web_fetch,extract_links,extract_images,save_markdown
   --preset <id>           选择预设（人设/工具策略/边界），如 builtin:search-only
   --max-turns <n>         agent 最大轮次，默认 4
   --max-tool-calls <n>    单次任务最大工具调用次数，默认 16

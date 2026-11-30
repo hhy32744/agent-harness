@@ -107,7 +107,7 @@ test("htmlToText 丢脚本样式、块级断行、解实体", () => {
   assert.equal(extractTitle(html), "标题 & 副题");
 });
 
-test("readUrl 与 agent 走同一个 fetch_url，并解析出正文", async () => {
+test("readUrl 与 agent 走同一个 web_fetch，并解析出正文", async () => {
   const original = globalThis.fetch;
   globalThis.fetch = (async () =>
     new Response("<title>Hi</title><p>hello world</p>", {
@@ -176,7 +176,7 @@ test("配置优先级：命令行 > DSH_* > DEEPSEEK_* > 默认", () => {
   assert.equal(config.apiKey, "k-dsh");
   assert.equal(config.model, "deepseek-reasoner");
   assert.equal(config.baseUrl, "https://api.deepseek.com");
-  assert.deepEqual(config.tools, ["web_search", "fetch_url", "extract_links", "extract_images", "save_markdown"]);
+  assert.deepEqual(config.tools, ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"]);
 
   const overridden = resolveConfig({ hosts: [], json: false, quiet: false, model: "cli-model" }, env);
   assert.equal(overridden.model, "cli-model");
@@ -476,7 +476,7 @@ test("web_search 工具返回结构化结果，且受工具白名单约束", asy
 
   const denied = await registry.invoke(
     { id: "c2", name: "web_search", args: { query: "agent" } },
-    { scope: new Scope({ allowedTools: ["fetch_url"] }), sessionId: "s", logger: () => {} },
+    { scope: new Scope({ allowedTools: ["web_fetch"] }), sessionId: "s", logger: () => {} },
   );
   assert.equal(denied.isError, true);
   assert.match(denied.content, /不在白名单/);
@@ -512,5 +512,5 @@ test("web_search 能解析必应结构，并还原 /ck/a 跳转链接", () => {
 
 test("createToolset 拒绝未知工具名并列出可选值", () => {
   assert.throws(() => createToolset(["nope"]), /未知工具 nope/);
-  assert.equal(createToolset(["fetch_url", "web_search"]).length, 2);
+  assert.equal(createToolset(["web_fetch", "web_search"]).length, 2);
 });

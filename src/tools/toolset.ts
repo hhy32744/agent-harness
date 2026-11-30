@@ -9,7 +9,7 @@ import { extractImagesTool, extractLinksTool, fetchUrlTool, saveMarkdownTool } f
 import { createWebSearchTool } from "./builtin/websearch";
 
 /** 爬虫默认工具集：先搜、再抓、抽链接、提图片、落盘 */
-export const DEFAULT_TOOL_NAMES = ["web_search", "fetch_url", "extract_links", "extract_images", "save_markdown"] as const;
+export const DEFAULT_TOOL_NAMES = ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"] as const;
 
 export interface ToolsetOptions {
   /** 覆盖搜索端点（默认取 DSH_SEARCH_ENDPOINT） */
@@ -25,7 +25,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
       case "web_search":
         tools.push(createWebSearchTool({ endpoint: options.searchEndpoint, fetchImpl: options.fetchImpl }));
         break;
-      case "fetch_url":
+      case "web_fetch":
         tools.push(fetchUrlTool);
         break;
       case "extract_links":

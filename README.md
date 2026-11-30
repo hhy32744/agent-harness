@@ -100,11 +100,11 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 <summary><b>npm run demo 输出节选</b>（端口与耗时每次不同）</summary>
 
 ```
-[    2ms] t1 tool.call  fetch_url {"url":"http://127.0.0.1:62132"}
-[   39ms] t1 tool.done  fetch_url ok 459 chars
-[   39ms] t2 tool.done  fetch_url ERROR 42 chars      ← 白名单外，未出网
+[    2ms] t1 tool.call  web_fetch {"url":"http://127.0.0.1:62132"}
+[   39ms] t1 tool.done  web_fetch ok 459 chars
+[   39ms] t2 tool.done  web_fetch ERROR 42 chars      ← 白名单外，未出网
 [   41ms] t3 tool.done  extract_links ok 279 chars
-[   45ms] t4 tool.done  fetch_url ok 369 chars
+[   45ms] t4 tool.done  web_fetch ok 369 chars
 [   54ms] t5 tool.done  save_markdown ok 106 chars
 [   55ms] t6 session  end     status=completed
 ```
@@ -160,7 +160,7 @@ agent-harness/
 │  ├─ index.ts                 公共出口（上层只从这里 import）
 │  ├─ types.ts                 消息协议（system / user / assistant / tool）
 │  ├─ llm/                     LLMClient + DeepSeek 适配 + 离线脚本模型
-│  ├─ tools/                   ToolRegistry + web_search / fetch_url / extract_links / save_markdown
+│  ├─ tools/                   ToolRegistry + web_search / web_fetch / extract_links / save_markdown
 │  ├─ session/                 消息流 + 事件日志 + fork
 │  ├─ scope/                   工具/主机白名单、轮次与次数/超时/输出预算
 │  ├─ system-prompt/           按工具集与作用域动态拼提示词
@@ -204,7 +204,7 @@ flowchart LR
 | --- | --- | --- |
 | 消息协议 | `src/types.ts` | 四类消息、`ToolCall`、`TokenUsage`、错误描述 |
 | LLM 适配 | `src/llm/` | `LLMClient` 接口、OpenAI 兼容实现（DeepSeek）、离线 `ScriptedLLM` |
-| 工具 | `src/tools/` | 注册表 + 搜索 / 抓取 / 抽链接 / 落盘四个内置工具 |
+| 工具 | `src/tools/` | 注册表 + 搜索 / 抓取 / 抽链接 / 提图片 / 落盘五个内置工具 |
 | 会话 | `src/session/` | 给模型看的 `messages`、给人复盘的 `events`、快照与 `fork` |
 | 作用域 | `src/scope/` | 工具与主机白名单、轮次 / 次数 / 超时 / 输出长度预算 |
 | 系统提示词 | `src/system-prompt/` | 按当前工具集与作用域动态拼装 |
@@ -218,7 +218,7 @@ flowchart LR
 | 决定 | 一句话说明 |
 | --- | --- |
 | **错误也是消息** | 未知工具、非法 JSON、超时、被拒绝，都变成 `isError` 的 `tool` 消息回填，模型能自我修正，进程不退出 |
-| **作用域前置** | `Scope` 在执行前判定；`fetch_url` 重定向后二次校验最终主机，防 302 绕过白名单 |
+| **作用域前置** | `Scope` 在执行前判定；`web_fetch` 重定向后二次校验最终主机，防 302 绕过白名单 |
 | **消息流 / 事件日志分离** | `messages` 严格按协议给模型看，`events` 记录轮次、耗时、拒绝原因给人复盘 |
 | **超时靠 `Promise.race`** | 只传 `AbortSignal` 不够——卡死的工具不理会 abort，必须外部竞速把它变成真正的拒绝 |
 
@@ -230,7 +230,7 @@ flowchart LR
 
 | 状态 | 能力 |
 | --- | --- |
-| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与四个内置工具（含零依赖 `web_search`）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 49 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `dsh`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
+| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与五个内置工具（含零依赖 `web_search`）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 70 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `dsh`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
 | 🔜 下一步 | 真实站点任务编排、URL 归一化与去重、限速与 `robots.txt`、批量并发抓取、结果结构化与清洗 |
 | 🧩 后续 | 流式输出、断点续爬、会话持久化、真实模型回归、可观测面板 |
 

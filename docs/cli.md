@@ -73,7 +73,7 @@ https://example.com/  →  200 text/html; charset=utf-8 | 577 B · 717ms
 This domain is for use in documentation examples without needing permission.
 ```
 
-**为什么单独有这么一条命令。** agent 读网页要过大模型，没配 key 就什么都演示不了；但"能读网页"是内核能力，跟有没有 key 无关。所以 `read` 不另写一份抓取实现，而是走 `ToolRegistry.invoke` 调用**同一个** `fetch_url` —— 作用域校验、超时收敛、错误包装的行为与 agent 里完全一致。换句话说：`dsh read` 能看到什么，agent 就能看到什么。
+**为什么单独有这么一条命令。** agent 读网页要过大模型，没配 key 就什么都演示不了；但"能读网页"是内核能力，跟有没有 key 无关。所以 `read` 不另写一份抓取实现，而是走 `ToolRegistry.invoke` 调用**同一个** `web_fetch` —— 作用域校验、超时收敛、错误包装的行为与 agent 里完全一致。换句话说：`dsh read` 能看到什么，agent 就能看到什么。
 
 | 参数 | 说明 |
 | --- | --- |
@@ -104,7 +104,7 @@ dsh prompt "把 example.com 的入口链接抓下来" --allow-host example.com -
 [warn] 模型密钥：未设置 DSH_API_KEY / DEEPSEEK_API_KEY —— 交互与 prompt 子命令需要它
 [warn] 模型端点：https://api.deepseek.com/models 未探测（缺少密钥）
 [ok  ] 输出目录：/path/to/out 可写（save_markdown 落盘位置）
-[ok  ] 工具集：4 个：web_search, fetch_url, extract_links, save_markdown
+[ok  ] 工具集：5 个：web_search, web_fetch, extract_links, extract_images, save_markdown
 [ok  ] 搜索端点：HTTP 200（https://www.bing.com/search）
 [ok  ] SSH 主机：6 个：node03, 192.168.200.130, ...
 [ok  ] 运行参数：model=deepseek-chat 主机白名单=未限制 轮次<=4 工具<=16
@@ -154,7 +154,7 @@ ssh -- <host> 'dsh prompt ... --allow-host ...'
 | `--model <name>` | 全部 | 默认 `DSH_MODEL` → `DEEPSEEK_MODEL` → `deepseek-chat` |
 | `--base-url <url>` | 全部 | OpenAI 兼容端点，默认 `https://api.deepseek.com` |
 | `--allow-host <hosts>` | 全部 | 抓取主机白名单，逗号分隔，支持 `*.example.com`；也接受整条 URL（自动取主机名） |
-| `--tools <names>` | 全部 | 默认 `web_search,fetch_url,extract_links,save_markdown` |
+| `--tools <names>` | 全部 | 默认 `web_search,web_fetch,extract_links,extract_images,save_markdown` |
 | `--max-turns <n>` | 全部 | agent 最大轮次，默认 4 |
 | `--max-tool-calls <n>` | 全部 | 单次任务工具调用上限，默认 16 |
 | `--json` | prompt / read / doctor | 机器可读输出 |
@@ -201,7 +201,7 @@ DSH_SEARCH_ENDPOINT="https://html.duckduckgo.com/html/" dsh prompt "搜点什么
 
 必应的部分结果走 `/ck/a?u=a1<base64url>` 跳转，工具会把它还原成真实地址；还原不出来的直接丢弃，绝不让模型拿着必应内部链接去抓。
 
-与作用域的关系需要说清楚：**搜索请求发往固定端点，URL 不由模型控制，因此不走抓取主机白名单**；但 `web_search` 本身仍受工具白名单约束（不想要联网搜索就从 `--tools` 里去掉它）；搜索结果里的页面再用 `fetch_url` 抓时，照常受 `--allow-host` 限制。
+与作用域的关系需要说清楚：**搜索请求发往固定端点，URL 不由模型控制，因此不走抓取主机白名单**；但 `web_search` 本身仍受工具白名单约束（不想要联网搜索就从 `--tools` 里去掉它）；搜索结果里的页面再用 `web_fetch` 抓时，照常受 `--allow-host` 限制。
 
 ## 11. 省钱指南（学生党）
 
@@ -229,7 +229,7 @@ DSH_MODEL=qwen4-max dsh prompt "..."      # 更强，但更贵且带思维链
 
 ```bash
 dsh prompt "任务" --max-turns 4        # 默认 4，能少则少
-dsh prompt "任务" --tools fetch_url    # 只留需要的工具，缩小 system prompt
+dsh prompt "任务" --tools web_fetch    # 只留需要的工具，缩小 system prompt
 dsh read <url> --max-bytes 4096        # 直读网页不过模型，完全不花钱
 ```
 

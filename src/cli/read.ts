@@ -1,9 +1,9 @@
 /**
- * `dsh read <url>`：把内核里的 fetch_url 直接暴露到命令行。
+ * `dsh read <url>`：把内核里的 web_fetch 直接暴露到命令行。
  *
  * 为什么单独做这条命令：agent 读网页要过大模型，没配 key 就演示不了。
  * 但"能不能读网页"是内核能力，和有没有 key 无关 —— 所以这里不搭一条旁路实现，
- * 而是走 ToolRegistry.invoke 调用**同一个** fetch_url，
+ * 而是走 ToolRegistry.invoke 调用**同一个** web_fetch，
  * 于是 scope 校验、超时、错误收敛的行为与 agent 完全一致，检查时看到的就是真身。
  */
 import { Scope } from "../scope";
@@ -11,7 +11,7 @@ import { ToolRegistry } from "../tools/registry";
 import { fetchUrlTool } from "../tools/builtin/web";
 import { decodeEntities } from "../tools/builtin/params";
 
-/** fetch_url 自己的硬上限，这里保持一致 */
+/** web_fetch 自己的硬上限，这里保持一致 */
 const HARD_MAX_BYTES = 512 * 1024;
 const DEFAULT_MAX_BYTES = 256 * 1024;
 /** 终端默认打印的正文长度，--full 可取消 */
@@ -48,7 +48,7 @@ export async function readUrl(input: ReadInput): Promise<ReadResult> {
   const hosts = input.hosts && input.hosts.length > 0 ? input.hosts : undefined;
 
   const scope = new Scope({
-    allowedTools: ["fetch_url"],
+    allowedTools: ["web_fetch"],
     allowedHosts: hosts,
     // 正文要原样带回终端，别让内核的输出预算先切一刀
     maxOutputChars: maxBytes * 2 + 4096,
@@ -57,7 +57,7 @@ export async function readUrl(input: ReadInput): Promise<ReadResult> {
 
   const registry = new ToolRegistry().register(fetchUrlTool);
   const msg = await registry.invoke(
-    { id: "read-1", name: "fetch_url", args: { url: input.url, maxBytes } },
+    { id: "read-1", name: "web_fetch", args: { url: input.url, maxBytes } },
     { scope, sessionId: "read", signal: input.signal, logger: () => {} },
   );
 

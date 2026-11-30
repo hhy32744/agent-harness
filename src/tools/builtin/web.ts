@@ -11,9 +11,9 @@ import { readNumber as num, readString as str, stripTags } from "./params";
 const USER_AGENT = "agent-harness/0.1 (+crawler agent)";
 const MAX_BYTES = 512 * 1024;
 
-/** 抓取一个 URL，返回 JSON 字符串（状态码 / 体积 / 正文） */
+/** 抓取一个 URL，返回 JSON 字符串（状态码 / 体积 / 正文）。工具名 web_fetch 对应验收清单里的「web-fetch」。 */
 export const fetchUrlTool: ToolDefinition = {
-  name: "fetch_url",
+  name: "web_fetch",
   description:
     "抓取一个 http/https 页面，返回 JSON：{url,status,contentType,bytes,truncated,html}。" +
     "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
