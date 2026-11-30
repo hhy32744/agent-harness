@@ -170,7 +170,7 @@ ssh -- <host> 'dsh prompt ... --allow-host ...'
 | --- | --- | --- |
 | `DSH_API_KEY` / `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` | 模型密钥，按此顺序取第一个 | 无，`prompt`/`chat` 必需 |
 | `DSH_BASE_URL` / `DEEPSEEK_BASE_URL` | OpenAI 兼容端点 | `https://api.deepseek.com` |
-| `DSH_MODEL` / `DEEPSEEK_MODEL` | 模型名 | `deepseek-chat` |
+| `DSH_MODEL` / `DEEPSEEK_MODEL` | 模型名 | `deepseek-chat`（阿里云 key 单独用则为 `deepseek-v4.1-flash-1017`） |
 | `DSH_SEARCH_ENDPOINT` | `web_search` 的搜索页地址 | `https://www.bing.com/search` |
 | `DSH_REMOTE_BIN` | `remote` 在远端执行的命令 | `dsh` |
 
@@ -178,7 +178,7 @@ ssh -- <host> 'dsh prompt ... --allow-host ...'
 
 ```bash
 export DASHSCOPE_API_KEY=sk-...     # 只此一个变量即可
-dsh doctor                         # 端点自动为 dashscope 兼容地址，模型 qwen-plus
+dsh doctor                         # 端点自动为 dashscope 兼容地址，模型 deepseek-v4.1-flash-1017
 dsh prompt "读出 example.com 首页标题" --allow-host example.com
 ```
 
@@ -209,11 +209,12 @@ DSH_SEARCH_ENDPOINT="https://html.duckduckgo.com/html/" dsh prompt "搜点什么
 
 **1. 用免费额度，并开「用完即停」。** 阿里云百炼新用户开通即赠 **每个模型各 100 万 Token（输入/输出分别计），有效期 90 天**，无需手动领取。在 [百炼控制台](https://bailian.console.aliyun.com/) 可以查剩余额度，并打开「免费额度用完即停」开关 —— 这样即使额度耗尽也不会产生欠费。以本项目的用量，一次「读网页 + 回答」大约 2000–3000 Token，100 万 Token 够跑几百次。
 
-**2. 默认就用便宜模型。** 只设 `DASHSCOPE_API_KEY` 时，本项目默认模型是 `qwen3.6-flash`：实测能正确发起 `tool_calls`、收敛快（约 25s 出答案，`qwen3.7-flash` 会磨蹭到超时），而价格比 `qwen-plus` 低一个数量级。需要更强的推理时再临时切：
+**2. 默认就用 DeepSeek 系列的 flash 档。** 只设 `DASHSCOPE_API_KEY` 时，本项目默认模型是 `deepseek-v4.1-flash-1017`（阿里云百炼上的 DeepSeek 系列）：实测能正确发起 `tool_calls`，flash 档便宜。需要更强的推理时再临时切：
 
 ```bash
+DSH_MODEL=deepseek-v4.1-flash-1017 dsh prompt "..."   # 默认即是它
 DSH_MODEL=qwen-plus dsh prompt "需要多步推理的复杂任务..."
-DSH_MODEL=qwen4-max dsh prompt "..."      # 最强，但更贵且带思维链
+DSH_MODEL=qwen4-max dsh prompt "..."      # 更强，但更贵且带思维链
 ```
 
 **3. 每次跑完看 Token 数。** `dsh prompt` 和交互模式都会打印本次用量，输入/输出分列：

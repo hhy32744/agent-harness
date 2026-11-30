@@ -283,7 +283,7 @@ console.log(result.status, result.turns, result.text);
 | --- | --- |
 | Node.js | ≥ 18（内置 fetch），实测 18.20.8 / 22.22.2 |
 | TypeScript | `^5.6`（devDependency，锁文件固定 5.9.3） |
-| 真实模型 | DeepSeek `deepseek-chat` 或阿里云 `qwen3.6-flash`（只设 `DASHSCOPE_API_KEY` 时自动切换，默认用便宜的 Flash），OpenAI 兼容协议 |
+| 真实模型 | DeepSeek 系列：`deepseek-chat`（官方端点）或 `deepseek-v4.1-flash-1017`（阿里云百炼，只设 `DASHSCOPE_API_KEY` 时自动切换），OpenAI 兼容协议 |
 | 可选覆盖 | `DSH_MODEL` / `DEEPSEEK_MODEL`、`DSH_BASE_URL` / `DEEPSEEK_BASE_URL`、`DSH_API_KEY` / `DASHSCOPE_API_KEY`、`DSH_SEARCH_ENDPOINT`、`DSH_REMOTE_BIN` |
 
 **提交约定**：一个主题一个 commit，用 `feat:` / `fix:` / `docs:` / `chore:` / `refactor:` / `test:` 前缀写清「改了什么、为什么」；不提交 `node_modules/`、`build/`、`out/`、`.env`，API key 只从环境变量读。详见 [开发与提交约定](docs/contributing.md)。
