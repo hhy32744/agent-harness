@@ -56,11 +56,21 @@
 git clone git@github.com:hhy32744/agent-harness.git
 cd agent-harness
 npm ci
-npm test          # 76 个用例，覆盖主循环全部退出路径、真实模型适配器、CLI 与网络读取
+npm test          # 78 个用例，覆盖主循环全部退出路径、真实模型适配器、CLI 与网络读取
 npm run demo      # 离线端到端闭环：脚本模型 + 本地 mock 站点
 ```
 
 本地开发时把 `npm ci` 换成 `npm install` 即可；两条命令都只需要 `typescript` 与 `@types/node` 两个开发依赖。
+
+### 配置密钥：写进 `.env` 一次就够
+
+密钥只认环境变量，但不必每次开终端都 `export` 一遍——在项目根新建 `.env`，程序启动时会自动读取：
+
+```bash
+DASHSCOPE_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY / DSH_API_KEY，三者取其一
+```
+
+`.env` 已被 `.gitignore` 忽略（`.env`、`.env.*`），不会进仓库。优先级是**环境变量 > `.env` 文件**，所以 CI、临时 `export` 都不会被文件顶掉；`dsh doctor` 的「配置文件」一项会明确写出「从哪个文件读到了哪几个键」，配错了不用猜。
 
 > [!TIP]
 > `npm run demo` **不需要 API key、不发外网请求**，会把 `LLM → 工具 → LLM` 完整跑一遍，还故意请求一次白名单外的站点，用来验证边界确实生效。

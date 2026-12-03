@@ -20,6 +20,7 @@ import { UsageError, parseArgv, parseHosts } from "../src/cli/args";
 import { runChat } from "../src/cli/chat";
 import { resolveConfig } from "../src/cli/config";
 import { parseSshHosts, runDoctor } from "../src/cli/doctor";
+import { loadDotEnv } from "../src/cli/env";
 import { main } from "../src/cli/index";
 import { runPromptTask, toJson } from "../src/cli/prompt";
 import { extractTitle, formatRead, htmlToText, readUrl } from "../src/cli/read";
@@ -635,4 +636,41 @@ test("web_search 支持强制指定 provider，不会偷偷换引擎", async () 
   );
   assert.equal(calls.length, 1);
   assert.match(calls[0]!, /so\.com/);
+});
+
+// ---------- .env 载入（让 npm run dsh 开箱即用） ----------
+
+test(".env：解析引号/注释/export 前缀，且不覆盖已有环境变量", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-env-"));
+  await writeFile(
+    join(dir, ".env"),
+    [
+      "# 注释行应被忽略",
+      "",
+      'DASHSCOPE_API_KEY="sk-from-file"',
+      "export DSH_MODEL=qwen-plus",
+      "BAD LINE WITHOUT EQUALS",
+      "EMPTY=",
+    ].join("\n"),
+    "utf8",
+  );
+
+  // 环境变量里已有的键必须赢，否则「我明明 export 了」会变成最难查的问题
+  const env: NodeJS.ProcessEnv = { DSH_MODEL: "from-shell" };
+  const info = loadDotEnv(dir, env);
+
+  assert.equal(env.DASHSCOPE_API_KEY, "sk-from-file"); // 引号被剥掉
+  assert.equal(env.DSH_MODEL, "from-shell"); // 未被文件覆盖
+  assert.deepEqual(info.applied, ["DASHSCOPE_API_KEY"]);
+  assert.deepEqual(info.skipped, ["DSH_MODEL"]);
+  assert.deepEqual(info.ignoredLines, [5, 6]); // 无等号行、空值行
+});
+
+test(".env：文件不存在时静默返回，不报错也不注入任何键", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsh-env-empty-"));
+  const env: NodeJS.ProcessEnv = {};
+  const info = loadDotEnv(dir, env);
+  assert.equal(info.file, undefined);
+  assert.deepEqual(info.applied, []);
+  assert.deepEqual(Object.keys(env), []);
 });

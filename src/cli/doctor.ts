@@ -15,6 +15,7 @@ import { BAIDU_ENDPOINT, BING_ENDPOINT, SO_ENDPOINT } from "../tools/builtin/web
 import { createToolset, DEFAULT_TOOL_NAMES } from "../tools/toolset";
 import { describeError } from "../types";
 import { resolveConfig } from "./config";
+import { getDotEnvInfo } from "./env";
 import type { RunOptions } from "./args";
 
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -67,6 +68,9 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorReport> {
   // 2) 密钥
   checks.push(checkApiKey(config.apiKey));
 
+  // 2.5) 密钥来源：区分「环境变量给的」和「项目根 .env 读的」，避免用户以为 .env 没生效
+  checks.push(checkDotEnv(Boolean(config.apiKey)));
+
   // 3) 模型端点：带密钥请求 /models，能区分"网络不通"和"密钥无效"
   checks.push(await checkEndpoint(config.baseUrl, config.model, config.apiKey, fetchImpl, timeoutMs));
 
@@ -108,6 +112,36 @@ function checkApiKey(apiKey: string | undefined): DoctorCheck {
 function mask(secret: string): string {
   if (secret.length <= 10) return "已设置（长度不足 10，无法掩码展示）";
   return `${secret.slice(0, 4)}...${secret.slice(-4)}（长度 ${secret.length}）`;
+}
+
+/**
+ * 密钥到底从哪来的。这一项存在的理由很具体：
+ * 用户配了 .env 却仍报「缺少模型密钥」时，得能一眼判断是文件没找到、还是被环境变量顶掉。
+ * 只报键名与条数，绝不出值。
+ */
+function checkDotEnv(hasKey: boolean): DoctorCheck {
+  const info = getDotEnvInfo();
+  if (!info.file) {
+    return hasKey
+      ? { name: "配置文件", status: "ok", detail: "未使用 .env，密钥来自环境变量" }
+      : {
+          name: "配置文件",
+          status: "warn",
+          detail: "未找到 .env：可在项目根新建 .env 写入 DSH_API_KEY=sk-...（该文件已被 .gitignore 忽略）",
+        };
+  }
+  if (info.applied.length > 0) {
+    return {
+      name: "配置文件",
+      status: "ok",
+      detail: `已从 ${info.file} 载入 ${info.applied.length} 项：${info.applied.join(", ")}`,
+    };
+  }
+  return {
+    name: "配置文件",
+    status: "ok",
+    detail: `${info.file} 存在，但其中的键已由环境变量提供（环境变量优先）`,
+  };
 }
 
 async function checkEndpoint(

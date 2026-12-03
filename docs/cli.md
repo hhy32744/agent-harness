@@ -101,15 +101,16 @@ dsh prompt "把 example.com 的入口链接抓下来" --allow-host example.com -
 
 ```
 [ok  ] Node 版本：v22.22.2（要求 >= 18）
-[warn] 模型密钥：未设置 DSH_API_KEY / DEEPSEEK_API_KEY —— 交互与 prompt 子命令需要它
-[warn] 模型端点：https://api.deepseek.com/models 未探测（缺少密钥）
+[ok  ] 模型密钥：sk-w...PXSM（长度 116）
+[ok  ] 配置文件：已从 /path/to/agent-harness/.env 载入 1 项：DASHSCOPE_API_KEY
+[ok  ] 模型端点：HTTP 200，193 个可用模型；目标模型 deepseek-v4.1-flash-1017
 [ok  ] 输出目录：/path/to/out 可写（save_markdown 落盘位置）
 [ok  ] 工具集：5 个：web_search, web_fetch, extract_links, extract_images, save_markdown
 [ok  ] 搜索端点：provider=auto，so 可用（HTTP 200）
 [ok  ] SSH 主机：6 个：node03, 192.168.200.130, ...
 [ok  ] 运行参数：model=deepseek-chat 主机白名单=未限制 轮次<=4 工具<=16
 
-结果：6 通过 / 2 警告 / 0 失败
+结果：9 通过 / 0 警告 / 0 失败
 ```
 
 检查项与判据：
@@ -117,7 +118,8 @@ dsh prompt "把 example.com 的入口链接抓下来" --allow-host example.com -
 | 检查 | 判据 | 失败意味着 |
 | --- | --- | --- |
 | Node 版本 | 主版本 ≥ 18 | 没有内置 `fetch`，跑不起来 |
-| 模型密钥 | `DSH_API_KEY` / `DEEPSEEK_API_KEY` 任一存在 | 只 warn：离线演示仍可用 |
+| 模型密钥 | `DSH_API_KEY` / `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` 任一存在 | 只 warn：离线演示仍可用 |
+| 配置文件 | 项目根 `.env` / `.env.local` / `$DSH_ENV_FILE` | 只 warn：可改用环境变量；这一项的目的是区分"文件没找到"和"被环境变量顶掉" |
 | 模型端点 | 带密钥 `GET {baseUrl}/models` | 401/403 判 fail（密钥无效），网络不通只 warn |
 | 输出目录 | 在 `out/` 写一个临时文件再删掉 | `save_markdown` 会失败 |
 | 工具集 | 按名字装载工具 | 名字拼错（`--tools`）在这里就暴露 |
@@ -175,8 +177,11 @@ ssh -- <host> 'dsh prompt ... --allow-host ...'
 | `DSH_SEARCH_ENDPOINT` | 自定义 HTML 搜索页地址（SearXNG 等），设了就只用它 | 空，走内置引擎链 |
 | `DSH_TAVILY_KEY` | Tavily 搜索 API key；配了就优先用 Tavily | 无 |
 | `DSH_REMOTE_BIN` | `remote` 在远端执行的命令 | `dsh` |
+| `DSH_ENV_FILE` | 指定要载入的 `.env` 路径 | 空，自动找项目根 `.env` / `.env.local` |
 
-优先级：**命令行 > `DSH_*` > `DEEPSEEK_*` > 内置默认**。`DASHSCOPE_API_KEY` 作为密钥兜底参与第一项，且当它是唯一密钥时，端点与默认模型自动切到阿里云：
+优先级：**命令行 > 环境变量 > `.env` 文件 > 内置默认**。`.env` 只在启动时读一次，且**从不覆盖已存在的环境变量**，所以 CI 与临时 `export` 永远赢过文件；文件里只写 `KEY=VALUE` 单行，`#` 开头为注释，容忍 `export ` 前缀与成对引号。`.env` 与 `.env.*` 都在 `.gitignore` 里，不会被提交。
+
+`DASHSCOPE_API_KEY` 作为密钥兜底参与第一项，且当它是唯一密钥时，端点与默认模型自动切到阿里云：
 
 ```bash
 export DASHSCOPE_API_KEY=sk-...     # 只此一个变量即可

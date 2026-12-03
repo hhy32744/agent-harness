@@ -32,6 +32,9 @@
 | `DSH_SEARCH_PROVIDER` | `web_search` 后端：`auto`/`so`/`bing`/`baidu`/`duckduckgo`/`tavily` | 可选，默认 `auto` |
 | `DSH_SEARCH_ENDPOINT` | 自定义 HTML 搜索页地址（SearXNG 等） | 可选，设了就不再走内置引擎链 |
 | `DSH_REMOTE_BIN` | `dsh remote` 在远端执行的命令名 | 可选，默认 `dsh` |
+| `DSH_ENV_FILE` | 指定启动时要载入的 `.env` 路径 | 可选，默认自动找项目根 `.env` / `.env.local` |
+
+本地开发建议把 key 写进项目根 `.env`（已被 `.gitignore` 忽略），这样 `npm run dsh` 不必每次 `export`；`.env` 只填 `KEY=VALUE` 单行，**不覆盖已存在的环境变量**，所以 CI 与临时 `export` 始终优先。
 
 `npm run demo`、`npm run demo:fetch` 与 `npm test` 都是离线的，**不需要任何 key，也不发外网请求**。
 
