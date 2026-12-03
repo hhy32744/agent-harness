@@ -105,7 +105,7 @@ dsh prompt "把 example.com 的入口链接抓下来" --allow-host example.com -
 [warn] 模型端点：https://api.deepseek.com/models 未探测（缺少密钥）
 [ok  ] 输出目录：/path/to/out 可写（save_markdown 落盘位置）
 [ok  ] 工具集：5 个：web_search, web_fetch, extract_links, extract_images, save_markdown
-[ok  ] 搜索端点：HTTP 200（https://www.bing.com/search）
+[ok  ] 搜索端点：provider=auto，so 可用（HTTP 200）
 [ok  ] SSH 主机：6 个：node03, 192.168.200.130, ...
 [ok  ] 运行参数：model=deepseek-chat 主机白名单=未限制 轮次<=4 工具<=16
 
@@ -171,7 +171,9 @@ ssh -- <host> 'dsh prompt ... --allow-host ...'
 | `DSH_API_KEY` / `DEEPSEEK_API_KEY` / `DASHSCOPE_API_KEY` | 模型密钥，按此顺序取第一个 | 无，`prompt`/`chat` 必需 |
 | `DSH_BASE_URL` / `DEEPSEEK_BASE_URL` | OpenAI 兼容端点 | `https://api.deepseek.com` |
 | `DSH_MODEL` / `DEEPSEEK_MODEL` | 模型名 | `deepseek-chat`（阿里云 key 单独用则为 `deepseek-v4.1-flash-1017`） |
-| `DSH_SEARCH_ENDPOINT` | `web_search` 的搜索页地址 | `https://www.bing.com/search` |
+| `DSH_SEARCH_PROVIDER` | `web_search` 的后端：`auto`/`so`/`bing`/`baidu`/`duckduckgo`/`tavily` | `auto`（中文走 360，英文走必应，自动回退） |
+| `DSH_SEARCH_ENDPOINT` | 自定义 HTML 搜索页地址（SearXNG 等），设了就只用它 | 空，走内置引擎链 |
+| `DSH_TAVILY_KEY` | Tavily 搜索 API key；配了就优先用 Tavily | 无 |
 | `DSH_REMOTE_BIN` | `remote` 在远端执行的命令 | `dsh` |
 
 优先级：**命令行 > `DSH_*` > `DEEPSEEK_*` > 内置默认**。`DASHSCOPE_API_KEY` 作为密钥兜底参与第一项，且当它是唯一密钥时，端点与默认模型自动切到阿里云：
@@ -186,20 +188,42 @@ dsh prompt "读出 example.com 首页标题" --allow-host example.com
 
 默认值只写在 `src/cli/config.ts` 一处，避免"doctor 检查的"和"实际跑的"不一致。
 
-## 10. `web_search` 为什么默认用必应
+## 10. `web_search` 的后端：多引擎 + 自动回退
 
-| 端点 | 结构 | 可达性 |
+**先说为什么要做多个引擎。** 单个引擎在中文长尾问题上是**静默降级**，不是报错：必应遇到冷门 query 会退化成对首词的词典结果。实测：
+
+| query | 必应返回的首条 | 360 返回的首条 |
 | --- | --- | --- |
-| `https://www.bing.com/search` | `<li class="b_algo"><h2><a>` + `<p class="b_lineclamp">` | 国内可直连（会 302 到 cn.bing.com） |
-| `https://html.duckduckgo.com/html/` | `a.result__a` + `a.result__snippet` | 部分网络环境不可达 |
+| 张铁牛在网络上指的是谁 | 张（汉语汉字）_百度百科 | #苹果CEO 张铁牛# 苹果新任 CEO John Ternus 的中文外号 |
+| 湛江沙虫酸奶是谁提出的创意 | 湛江市人民政府门户网站 | 湛江海味闯进酸奶杯!全国首创把沙虫、生蚝做成酸奶 |
 
-解析器按页面特征**自动识别**（见 `parseSearchHtml`），所以换端点通常不用改代码：
+前者会让模型拿着"张字百科"一本正经地编答案，比直接报错更危险。所以内核里做了三件事：**多引擎、按语种路由、质量闸门**。
 
-```bash
-DSH_SEARCH_ENDPOINT="https://html.duckduckgo.com/html/" dsh prompt "搜点什么"
+| 后端 | 端点 | 页面结构 | 定位 |
+| --- | --- | --- | --- |
+| `so`（360） | `https://www.so.com/s?q=` | `li.res-list` + `data-mdurl` | 中文长尾覆盖最好，中文默认首选 |
+| `bing` | `https://www.bing.com/search?q=` | `li.b_algo > h2 > a` | 英文 / 技术资料首选，中文只作兜底 |
+| `baidu` | `https://www.baidu.com/s?wd=` | `div.c-container` + `mu` | 中文结果最全，但无 cookie 时易跳安全验证，排最后 |
+| `duckduckgo` | `https://html.duckduckgo.com/html/` | `a.result__a` | 结构干净，部分网络环境不可达 |
+| `tavily` | `https://api.tavily.com/search` | JSON | 需 `DSH_TAVILY_KEY`，配了就优先用它 |
+
+**自动路由**（`resolveSearchChain`）：
+
+- query 含汉字 → `so` → `bing` → `baidu`；
+- 纯英文 → `bing` → `so` → `duckduckgo`；
+- 配了 `DSH_TAVILY_KEY` → `tavily` 打头；
+- 显式指定 `provider`（工具的 `provider` 参数或 `DSH_SEARCH_PROVIDER`）→ **只试这一个**，失败就报错，方便排查；
+- 显式给了 `DSH_SEARCH_ENDPOINT`（自建 SearXNG 等）→ 只用它。
+
+**质量闸门**（`hitCoverage`）：把 query 剥掉"是谁 / 在网络上 / 指的是"这类提问套话，再用**最长公共子串（≥2 字）**算前 3 条结果覆盖了 query 的多少字符。命中率低于 0.35 就换下一个引擎重试，并把过程写进返回值：
+
+```json
+{"provider":"so","coverage":0.27,"lowConfidence":true,"tried":[{"provider":"so","reason":"结果匹配度低（27%）"}]}
 ```
 
-必应的部分结果走 `/ck/a?u=a1<base64url>` 跳转，工具会把它还原成真实地址；还原不出来的直接丢弃，绝不让模型拿着必应内部链接去抓。
+`lowConfidence` 是给模型看的信号：**别直接下结论，换关键词或换 provider，再用 `web_fetch` 核对原文**。之所以用字符覆盖而不是"分词命中率"，是因为中文二元组会把"在网络上""指的是谁"拆成一堆跨词边界的假词，正常结果永远命中不了，好结果会被误判。
+
+搜索请求仍会还原真实地址：360 取 `data-mdurl`（`href` 是 `so.com/link?m=` 跳转链），百度取 `mu` 属性，必应解 `/ck/a?u=a1<base64url>`；还原不出来的条目直接丢弃，绝不让模型拿着搜索引擎内部链接去抓。
 
 与作用域的关系需要说清楚：**搜索请求发往固定端点，URL 不由模型控制，因此不走抓取主机白名单**；但 `web_search` 本身仍受工具白名单约束（不想要联网搜索就从 `--tools` 里去掉它）；搜索结果里的页面再用 `web_fetch` 抓时，照常受 `--allow-host` 限制。
 
@@ -285,10 +309,11 @@ dsh preset import list.json      # 导入清单，只更新本地已有 id
 
 ## 11d. web_search 的后端切换
 
-默认零依赖抓必应 HTML；两种切换方式：
+默认 `provider=auto`：中文走 360、英文走必应，跑偏了自动换下一个。三种切换方式：
 
-- `DSH_SEARCH_ENDPOINT`：换 HTML 搜索引擎（必应 / DuckDuckGo / SearXNG），解析器按页面特征自动识别；
-- `DSH_SEARCH_PROVIDER=tavily` + `DSH_TAVILY_KEY`：改用 Tavily JSON API（`TAVILY_ENDPOINT` 固定），返回更稳但需 key 与额度。
+- `DSH_SEARCH_PROVIDER=so|bing|baidu|duckduckgo|tavily|auto`：固定后端（固定后不再回退，失败直接报错，便于排查）；
+- 工具参数 `provider`：模型可以在单次调用里指定，中文冷门问题建议 `so` 或 `baidu`；
+- `DSH_SEARCH_ENDPOINT`：接自建 SearXNG 等，解析器按页面特征自动识别，设了它就不再走内置引擎链。 `DSH_SEARCH_PROVIDER=tavily` 还需配 `DSH_TAVILY_KEY`。
 
 进程内带 10 分钟搜索缓存：同一 query 秒回，TUI 状态栏会显示缓存命中，既省钱又能看出重复调用。
 

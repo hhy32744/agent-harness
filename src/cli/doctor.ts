@@ -11,7 +11,7 @@
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { DEFAULT_SEARCH_ENDPOINT } from "../tools/builtin/websearch";
+import { BAIDU_ENDPOINT, BING_ENDPOINT, SO_ENDPOINT } from "../tools/builtin/websearch";
 import { createToolset, DEFAULT_TOOL_NAMES } from "../tools/toolset";
 import { describeError } from "../types";
 import { resolveConfig } from "./config";
@@ -77,7 +77,7 @@ export async function runDoctor(deps: DoctorDeps = {}): Promise<DoctorReport> {
   checks.push(checkTools(config.tools));
 
   // 6) 搜索端点
-  checks.push(await checkSearchEndpoint(config.searchEndpoint, fetchImpl, timeoutMs));
+  checks.push(await checkSearchEndpoint(config.searchEndpoint, fetchImpl, timeoutMs, config.searchProvider));
 
   // 7) ssh 主机（remote 子命令依赖）
   checks.push(await checkSshHosts(sshConfigPath));
@@ -168,32 +168,65 @@ function checkTools(names: string[]): DoctorCheck {
   }
 }
 
+/**
+ * 搜索可用性检查：按 auto 链逐个探测（360 → 必应 → 百度），
+ * 报"第一个能用的引擎"，因为 web_search 本身就是这个策略；
+ * 只测一个端点会在那个引擎被限流时给出误导性的 warn。
+ */
 async function checkSearchEndpoint(
   endpoint: string | undefined,
   fetchImpl: typeof fetch,
   timeoutMs: number,
+  provider?: string,
 ): Promise<DoctorCheck> {
-  const target = endpoint ?? process.env.DSH_SEARCH_ENDPOINT ?? DEFAULT_SEARCH_ENDPOINT;
-  try {
-    const resp = await withTimeout(
-      fetchImpl(`${target}${target.includes("?") ? "&" : "?"}q=test`, {
-        method: "GET",
-        headers: { accept: "text/html" },
-      }),
-      timeoutMs,
-    );
-    return {
-      name: "搜索端点",
-      status: resp.ok ? "ok" : "warn",
-      detail: `HTTP ${resp.status}（${target}）${resp.ok ? "" : "；被拦截时可换 DSH_SEARCH_ENDPOINT"}`,
-    };
-  } catch (err) {
-    return {
-      name: "搜索端点",
-      status: "warn",
-      detail: `无法连通 ${target}：${describeError(err)}；web_search 不可用，其余工具不受影响`,
-    };
+  const forced = provider && provider !== "auto" ? provider : undefined;
+  if (endpoint || forced) {
+    const target = endpoint ?? (forced === "bing" ? BING_ENDPOINT : forced === "baidu" ? BAIDU_ENDPOINT : SO_ENDPOINT);
+    const url = `${target}${target.includes("?") ? "&" : "?"}q=test`;
+    try {
+      const resp = await withTimeout(fetchImpl(url, { method: "GET", headers: { accept: "text/html" } }), timeoutMs);
+      return {
+        name: "搜索端点",
+        status: resp.ok ? "ok" : "warn",
+        detail: `HTTP ${resp.status}（${target}，provider=${forced ?? "自定义"}）${resp.ok ? "" : "；被拦截时可换 DSH_SEARCH_PROVIDER / DSH_SEARCH_ENDPOINT"}`,
+      };
+    } catch (err) {
+      return {
+        name: "搜索端点",
+        status: "warn",
+        detail: `无法连通 ${target}：${describeError(err)}；web_search 不可用，其余工具不受影响`,
+      };
+    }
   }
+
+  const tried: string[] = [];
+  for (const [name, base] of [
+    ["so", SO_ENDPOINT],
+    ["bing", BING_ENDPOINT],
+    ["baidu", BAIDU_ENDPOINT],
+  ] as const) {
+    try {
+      const resp = await withTimeout(
+        fetchImpl(`${base}?q=test`, { method: "GET", headers: { accept: "text/html" } }),
+        timeoutMs,
+      );
+      tried.push(`${name}=${resp.status}`);
+      if (resp.ok) {
+        return {
+          name: "搜索端点",
+          status: "ok",
+          detail: `provider=auto，${name} 可用（HTTP ${resp.status}）${tried.length > 1 ? `；优先项：${tried.slice(0, -1).join(",")}` : ""}`,
+        };
+      }
+    } catch (err) {
+      tried.push(`${name}=${describeError(err).slice(0, 40)}`);
+    }
+  }
+  return {
+    name: "搜索端点",
+    status: "warn",
+    detail: `自动链全部不通（${tried.join("；")}）；web_search 不可用，其余工具不受影响`,
+  };
 }
 
 async function checkSshHosts(configPath: string): Promise<DoctorCheck> {

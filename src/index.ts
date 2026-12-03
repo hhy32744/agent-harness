@@ -55,13 +55,23 @@ export {
   saveMarkdownTool,
   webSearchTool,
   createWebSearchTool,
+  parseSearchHtml,
+  parseSoHtml,
+  parseBaiduHtml,
+  parseBingHtml,
   parseDuckDuckGoHtml,
   parseTavilyJson,
+  hitCoverage,
+  normalizeProvider,
+  resolveSearchChain,
   clearSearchCache,
+  SO_ENDPOINT,
+  BING_ENDPOINT,
+  BAIDU_ENDPOINT,
   createToolset,
   DEFAULT_TOOL_NAMES,
 } from "./tools";
-export type { JsonSchema, SearchHit, ToolContext, ToolDefinition, ToolResult, ToolSpec } from "./tools";
+export type { JsonSchema, SearchHit, SearchProvider, ToolContext, ToolDefinition, ToolResult, ToolSpec } from "./tools";
 
 export type {
   AssistantMessage,

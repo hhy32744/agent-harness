@@ -327,8 +327,9 @@ read 专用参数：
   DSH_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY
                                   模型密钥，按此顺序取第一个；阿里云只需这一个变量
   DSH_BASE_URL / DSH_MODEL        端点与模型
-  DSH_SEARCH_ENDPOINT             web_search 的 html 后端搜索页地址（默认必应）
-  DSH_SEARCH_PROVIDER=tavily      web_search 改用 Tavily JSON API（需 DSH_TAVILY_KEY）
+  DSH_SEARCH_PROVIDER             web_search 后端：auto/so(360)/bing/baidu/duckduckgo/tavily（默认 auto）
+  DSH_SEARCH_ENDPOINT             自定义 HTML 搜索页地址（SearXNG 等），设了就不再走内置引擎链
+  DSH_TAVILY_KEY                  配了就优先用 Tavily（结果更稳，需额度）
   DSH_TAVILY_KEY                  Tavily API key（仅 tavily 后端用）
   DSH_HOME                        配置目录，预设存 $DSH_HOME/presets.json，默认 ~/.dsh
   DSH_PRESET                      默认预设 id（也可用 --preset 覆盖）

@@ -24,7 +24,16 @@ import { main } from "../src/cli/index";
 import { runPromptTask, toJson } from "../src/cli/prompt";
 import { extractTitle, formatRead, htmlToText, readUrl } from "../src/cli/read";
 import { buildRemoteCommand, buildSshArgv, shellQuote } from "../src/cli/remote";
-import { parseSearchHtml, parseDuckDuckGoHtml, createWebSearchTool } from "../src/tools/builtin/websearch";
+import {
+  createWebSearchTool,
+  hitCoverage,
+  normalizeProvider,
+  parseBaiduHtml,
+  parseDuckDuckGoHtml,
+  parseSearchHtml,
+  parseSoHtml,
+  resolveSearchChain,
+} from "../src/tools/builtin/websearch";
 import { createToolset } from "../src/tools/toolset";
 
 // ===== 参数解析 =====
@@ -513,4 +522,117 @@ test("web_search 能解析必应结构，并还原 /ck/a 跳转链接", () => {
 test("createToolset 拒绝未知工具名并列出可选值", () => {
   assert.throws(() => createToolset(["nope"]), /未知工具 nope/);
   assert.equal(createToolset(["web_fetch", "web_search"]).length, 2);
+});
+
+// ===== web_search 多引擎 / 回退 / 质量闸门 =====
+
+const SO_HTML = `
+<ul class="result">
+  <li class="res-list"> <style>.x{color:red}</style> 其他人还搜了 AI生成内容 <a href="https://hao.360.com/">导航</a> </li>
+  <li class="res-list"> <h3  class="res-title"><a href="https://www.so.com/link?m=abc" data-mdurl="https://difang.gmw.cn/gd/news_1.htm">湛江<em>海味</em>闯进<em>酸奶</em>杯!全国首创把<em>沙虫</em>做成酸奶_光明网</a></h3>
+    <p class="res-desc"><span class="gray">2026年9月2日 - </span><span data-result-summary>由岭南师范学院联合企业研发的<em>沙虫</em><em>酸奶</em>正式中试投产</span></p></li>
+  <li class="res-list"> <h3><a href="https://www.so.com/link?m=def" data-mdurl="https://www.lingnan.edu.cn/info/1.htm">沙虫生蚝酸奶正式投产-岭南师范学院</a></h3>
+    <p class="res-desc"><span data-result-summary>国内首创的海洋功能性发酵乳制品</span></p></li>
+</ul>`;
+
+test("web_search 解析 360：取 data-mdurl 真实地址、还原被高亮切断的中文、跳过导航卡片", () => {
+  const hits = parseSoHtml(SO_HTML, 5);
+  assert.equal(hits.length, 2);
+  assert.deepEqual(hits[0], {
+    title: "湛江海味闯进酸奶杯!全国首创把沙虫做成酸奶_光明网",
+    url: "https://difang.gmw.cn/gd/news_1.htm",
+    snippet: "由岭南师范学院联合企业研发的沙虫酸奶正式中试投产",
+  });
+  assert.equal(hits[1]!.url, "https://www.lingnan.edu.cn/info/1.htm");
+  // 自动识别器也要能认出 360 页面
+  assert.equal(parseSearchHtml(SO_HTML, 5)[0]!.url, hits[0]!.url);
+});
+
+test("web_search 解析百度：取 mu 属性里的真实地址", () => {
+  const html = `
+<div class="result c-container xpath-log" mu="https://weibo.com/2302292872/RhtAku8fH">
+  <h3 class="t"><a href="http://www.baidu.com/link?url=xyz">苹果CEO <em>张铁牛</em> 来自太平洋科技 - 微博</a></h3>
+  <div class="c-abstract">苹果新任 CEO John Ternus 被网友玩梗，起了<em>张铁牛</em>这个外号</div>
+</div>
+<div class="result c-container" mu="https://yule.sohu.com/a/1.htm">
+  <h3><a href="/link?url=abc">张铁牛连爆猛料</a></h3>
+  <span class="content-right_8Zs40">爆料者是剧组美工张铁牛</span>
+</div>`;
+  const hits = parseBaiduHtml(html, 5);
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0]!.url, "https://weibo.com/2302292872/RhtAku8fH");
+  assert.equal(hits[0]!.title, "苹果CEO 张铁牛 来自太平洋科技 - 微博");
+  assert.match(hits[0]!.snippet, /John Ternus/);
+  assert.equal(hits[1]!.snippet, "爆料者是剧组美工张铁牛");
+});
+
+test("搜索质量闸门：必应退化成单字词典结果时判 0，真正命中实体时判高分", () => {
+  const junk = [{ title: "张（汉语汉字）_百度百科", url: "https://baike.baidu.com/item/张", snippet: "张为形声字，从弓、长声" }];
+  const good = [
+    { title: "#苹果CEO 张铁牛# 来自太平洋科技 - 微博", url: "https://weibo.com/1", snippet: "苹果新任 CEO John Ternus 被网友起了张铁牛这个中文外号" },
+  ];
+  assert.equal(hitCoverage("张铁牛在网络上指的是谁", junk), 0);
+  assert.equal(hitCoverage("张铁牛在网络上指的是谁", good), 1);
+  assert.ok(hitCoverage("湛江沙虫酸奶是谁提出的创意", [
+    { title: "湛江海味闯进酸奶杯", url: "https://a.test/1", snippet: "沙虫酸奶在湛江投产" },
+  ]) > 0.5);
+});
+
+test("搜索链自动路由：中文走 360，英文走必应，配了 Tavily key 则优先 Tavily", () => {
+  assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["so", "bing", "baidu"]);
+  assert.deepEqual(resolveSearchChain({ query: "python asyncio tutorial" }), ["bing", "so", "duckduckgo"]);
+  assert.deepEqual(resolveSearchChain({ query: "张铁牛是谁", apiKey: "tvly-x" }), ["tavily", "so", "bing", "baidu"]);
+  assert.deepEqual(resolveSearchChain({ query: "x", endpoint: "https://searx.test/search" }), ["custom"]);
+  assert.equal(normalizeProvider("360"), "so");
+  assert.equal(normalizeProvider("DDG"), "duckduckgo");
+  assert.equal(normalizeProvider(undefined), "auto");
+});
+
+test("web_search 结果跑偏时自动换引擎，并把换引擎过程写进返回值", async () => {
+  const calls: string[] = [];
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("so.com")) {
+      // 360 这次只回了无关内容（模拟页面改版 / 被降级）
+      return new Response(SO_HTML.replace(/沙虫|酸奶|湛江/g, "旅游"), { headers: { "content-type": "text/html" } });
+    }
+    return new Response(
+      `<ol><li class="b_algo"><h2><a href="https://news.test/1">张铁牛 是网友给苹果新 CEO 起的中文外号</a></h2>
+       <p class="b_lineclamp2">John Ternus 被国内网友叫张铁牛</p></li></ol>`,
+      { headers: { "content-type": "text/html" } },
+    );
+  }) as typeof fetch;
+
+  const tool = createWebSearchTool({ fetchImpl: fakeFetch });
+  const registry = new ToolRegistry().register(tool);
+  const res = await registry.invoke(
+    { id: "c1", name: "web_search", args: { query: "张铁牛在网络上指的是谁" } },
+    { scope: new Scope({ allowedTools: ["web_search"] }), sessionId: "s", logger: () => {} },
+  );
+  const payload = JSON.parse(res.content) as {
+    provider: string;
+    results: Array<{ url: string }>;
+    tried?: Array<{ provider: string; reason: string }>;
+  };
+  assert.equal(payload.provider, "bing");
+  assert.equal(payload.results[0]!.url, "https://news.test/1");
+  assert.match(payload.tried?.[0]?.reason ?? "", /匹配度低/);
+  assert.equal(calls.length, 2);
+});
+
+test("web_search 支持强制指定 provider，不会偷偷换引擎", async () => {
+  const calls: string[] = [];
+  const fakeFetch = (async (input: string | URL | Request) => {
+    calls.push(String(input));
+    return new Response(SO_HTML, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+  const tool = createWebSearchTool({ fetchImpl: fakeFetch });
+  const registry = new ToolRegistry().register(tool);
+  await registry.invoke(
+    { id: "c1", name: "web_search", args: { query: "沙虫酸奶", provider: "so" } },
+    { scope: new Scope({ allowedTools: ["web_search"] }), sessionId: "s", logger: () => {} },
+  );
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /so\.com/);
 });

@@ -11,6 +11,8 @@ import { OpenAICompatibleClient } from "../llm/openai-client";
 import type { LLMClient } from "../llm/types";
 import type { ToolDefinition } from "../tools/types";
 import { createToolset, DEFAULT_TOOL_NAMES } from "../tools/toolset";
+import { normalizeProvider } from "../tools/builtin/websearch";
+import type { SearchProvider } from "../tools/builtin/websearch";
 import type { RunOptions } from "./args";
 
 export interface CliConfig {
@@ -27,6 +29,8 @@ export interface CliConfig {
   role: string;
   /** 搜索端点；undefined 交给工具自己取环境变量/默认值 */
   searchEndpoint?: string;
+  /** 搜索后端；auto = 按语种自动选并逐级回退 */
+  searchProvider: SearchProvider | "auto";
   /** remote 子命令在远端执行的命令名 */
   remoteBin: string;
   /** 本次生效的预设（解析后的配置），没有则为 undefined */
@@ -95,6 +99,7 @@ export function resolveConfig(options: RunOptions, env: NodeJS.ProcessEnv = proc
     tools,
     role: options.role ?? resolved?.role ?? DEFAULTS.role,
     searchEndpoint: resolved?.searchEndpoint ?? pick(env.DSH_SEARCH_ENDPOINT),
+    searchProvider: normalizeProvider(pick(env.DSH_SEARCH_PROVIDER)),
     remoteBin: pick(env.DSH_REMOTE_BIN) ?? DEFAULTS.remoteBin,
     preset: resolved ? { id: resolved.id, name: resolved.name, role: resolved.role, extraRules: resolved.extraRules } : undefined,
   };
@@ -120,7 +125,10 @@ export function createScope(config: CliConfig): Scope {
 }
 
 export function createTools(config: CliConfig): ToolDefinition[] {
-  return createToolset(config.tools, { searchEndpoint: config.searchEndpoint });
+  return createToolset(config.tools, {
+    searchEndpoint: config.searchEndpoint,
+    searchProvider: config.searchProvider,
+  });
 }
 
 /** 给 preset 子命令 / TUI 用：加载同一份预设文件，保证和 resolveConfig 看到的是同一份状态 */

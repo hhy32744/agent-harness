@@ -6,7 +6,7 @@
 
 一个由大模型驱动、可约束的网页爬取 Agent。当前交付的是它的最小可运行内核：消息协议、工具执行、会话记录、作用域与 agent 主循环。不依赖框架、不引第三方运行时库，只用 TypeScript + Node 内置能力。
 
-`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `49 / 49 测试通过` · `ISC`
+`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `76 / 76 测试通过` · `ISC`
 
 ---
 
@@ -56,7 +56,7 @@
 git clone git@github.com:hhy32744/agent-harness.git
 cd agent-harness
 npm ci
-npm test          # 70 个用例，覆盖主循环全部退出路径、真实模型适配器、CLI 与网络读取
+npm test          # 76 个用例，覆盖主循环全部退出路径、真实模型适配器、CLI 与网络读取
 npm run demo      # 离线端到端闭环：脚本模型 + 本地 mock 站点
 ```
 
@@ -86,7 +86,7 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 | `npm run build` | `tsc` 编译到 `build/` |
 | `npm run typecheck` | 只做类型检查，不产出文件 |
 | `npm run verify` | 类型检查 + 全量测试 |
-| `npm test` | 编译 + 运行 70 个用例 |
+| `npm test` | 编译 + 运行 76 个用例 |
 | `npm run dsh` | 编译后启动 `dsh`（不带参数即交互聊天） |
 | `npm run doctor` | 编译后跑一次环境与配置检查 |
 | `npm run demo` | 离线端到端闭环 |
@@ -171,7 +171,7 @@ agent-harness/
 │  ├─ cli.ts                   端到端闭环（demo / demo:live）
 │  ├─ mock-site.ts             本地 mock 站点
 │  └─ fetch-basics.ts          底层抓取能力自检（demo:fetch）
-├─ tests/                       ← 70 个用例（core 19 + cli 30 + features 21）
+├─ tests/                       ← 76 个用例（core 19 + cli 36 + features 21）
 ├─ scripts/setup.sh            ← Linux 一键装环境与自检
 ├─ docs/                       ← 架构、命令行、底层能力、开发约定
 ├─ .github/workflows/ci.yml    ← 多平台自动验证
@@ -221,6 +221,7 @@ flowchart LR
 | **作用域前置** | `Scope` 在执行前判定；`web_fetch` 重定向后二次校验最终主机，防 302 绕过白名单 |
 | **消息流 / 事件日志分离** | `messages` 严格按协议给模型看，`events` 记录轮次、耗时、拒绝原因给人复盘 |
 | **超时靠 `Promise.race`** | 只传 `AbortSignal` 不够——卡死的工具不理会 abort，必须外部竞速把它变成真正的拒绝 |
+| **搜索结果要验质** | 单一引擎会静默降级（必应把"张铁牛是谁"答成"张"字百科）；`web_search` 多引擎按语种路由，用字符覆盖率判定跑偏就换引擎，并把 `lowConfidence` 回填给模型 |
 
 完整的模块职责、失败路径清单和扩展方式见 [架构与设计说明](docs/architecture.md)。
 
@@ -230,7 +231,7 @@ flowchart LR
 
 | 状态 | 能力 |
 | --- | --- |
-| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与五个内置工具（含零依赖 `web_search`）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 70 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `dsh`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
+| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与五个内置工具（含零依赖 `web_search`：360 / 必应 / 百度 / DuckDuckGo / Tavily 多后端）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 76 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `dsh`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
 | 🔜 下一步 | 真实站点任务编排、URL 归一化与去重、限速与 `robots.txt`、批量并发抓取、结果结构化与清洗 |
 | 🧩 后续 | 流式输出、断点续爬、会话持久化、真实模型回归、可观测面板 |
 
