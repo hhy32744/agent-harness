@@ -135,6 +135,14 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 平台模型（`deepseek-v4.1-flash`）实测支持 `image_url`，一张索引卡连同问题约 336 prompt tokens。
 
+## 轮次与收尾
+
+- 默认 10 轮、32 次工具调用，可用 `RUOXI_BENCH_MAX_TURNS` / `RUOXI_BENCH_MAX_TOOL_CALLS` 调；
+- **最后 2 轮会摘掉工具**（请求里 `tools: []`），并追加一句"预算即将用尽，立即作答"。
+  看图题最容易犯的毛病就是"再核实一下"，一路抓到第 10 轮、最后一句答复都没有 ——
+  实测两题都是这么丢分的，硬约束比提示词可靠；
+- 内核在预算耗尽后还有一次"不带工具作答"的机会，两层叠加保证提交的 `answer` 不是空串。
+
 ## 生成的文件
 
 评测题经常要求「把结果写进 answer.txt」。除了内核原有的 `save_markdown`，评测模式还挂四个工具：
@@ -185,7 +193,7 @@ ruoxi.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
 cat answer.txt && head -3 trace.jsonl
 ```
 
-仓库里还带了 21 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
+仓库里还带了 23 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
 其中两项是**真子进程 + 真 HTTP 服务**的端到端：一项校验完整契约，另一项校验模型不可达时的降级行为。
 
 ## 常见失败与排查

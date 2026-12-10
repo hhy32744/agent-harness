@@ -22,6 +22,7 @@ import { DEFAULT_TOOL_NAMES, createToolset } from "../tools/toolset";
 import { normalizeProvider } from "../tools/builtin/websearch";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
+import { FinalizeLLM } from "./finalize";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
 import { createBenchTools, type Artifact } from "./tools";
@@ -163,6 +164,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   }
 
   const fetchImpl = options.fetchImpl ?? fetch;
+  const maxTurns = options.maxTurns ?? intOr(env.RUOXI_BENCH_MAX_TURNS, DEFAULTS.maxTurns);
+  const maxToolCalls = options.maxToolCalls ?? intOr(env.RUOXI_BENCH_MAX_TOOL_CALLS, DEFAULTS.maxToolCalls);
   let model = options.model ?? pick(env.RUOXI_BENCH_MODEL, env.RUOXI_MODEL);
   if (!model) {
     model = await detectModel(options.baseUrl, options.apiKey, fetchImpl);
@@ -191,7 +194,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     attachments.some((a) => a.kind === "image")
       ? await loadImages(attachments, fetchImpl, AbortSignal.timeout(20_000))
       : { images: [], notes: [] as string[], bytes: 0 };
-  const llm =
+  const visionLlm =
     imageLoad.images.length > 0
       ? new VisionLLM(baseLlm, true, {
           // 几十 KB 的索引卡每轮重发几乎不花 token，却能让模型一直"看得见"；
@@ -203,6 +206,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
           },
         })
       : baseLlm;
+  // 最后两轮摘掉工具强制收尾：看图题最容易"一直核实、始终不答"
+  const llm = new FinalizeLLM(visionLlm, maxTurns);
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES], {
@@ -222,8 +227,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     allowedTools: tools.map((t) => t.name),
     // 评测题的附件在任意域名下，不能预设白名单；内网地址仍由 scope 拦
     allowedHosts: undefined,
-    maxTurns: options.maxTurns ?? intOr(env.RUOXI_BENCH_MAX_TURNS, DEFAULTS.maxTurns),
-    maxToolCalls: options.maxToolCalls ?? intOr(env.RUOXI_BENCH_MAX_TOOL_CALLS, DEFAULTS.maxToolCalls),
+    maxTurns,
+    maxToolCalls,
     maxOutputChars: DEFAULTS.maxOutputChars,
     toolTimeoutMs: DEFAULTS.toolTimeoutMs,
   });

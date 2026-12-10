@@ -22,6 +22,7 @@ import { createBenchTools, resolveInside } from "../src/bench/tools";
 import { TraceWriter } from "../src/bench/trace";
 import { runBench } from "../src/bench/runner";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
+import { FinalizeLLM } from "../src/bench/finalize";
 import type { AssistantMessage, Message } from "../src/types";
 
 // ---------------------------------------------------------------- 纯函数层
@@ -591,4 +592,38 @@ test("isVisionRejection / stripImages：只把 4xx 当协议拒绝，降级时�
   const user = stripped.messages[0]!;
   assert.equal(typeof user.content, "string");
   assert.match(user.content as string, /按索引卡作答/);
+});
+
+// ---------------------------------------------------------------- 收尾预算
+
+test("FinalizeLLM：最后两轮摘掉工具并要求直接作答", async () => {
+  const seen: Array<{ tools: number; toldToFinish: boolean }> = [];
+  const inner = {
+    name: "inner",
+    chat: async (req: { messages: Message[]; tools: unknown[] }) => {
+      seen.push({
+        tools: req.tools.length,
+        toldToFinish: req.messages.some((m) => m.role === "system" && String(m.content).includes("预算即将用尽")),
+      });
+      return OK;
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 10);
+
+  assert.equal(llm.finalizeAt, 9);
+  for (let i = 0; i < 10; i += 1) await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "t" } as never] });
+
+  assert.deepEqual(
+    seen.map((s) => s.tools),
+    [1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+  );
+  assert.deepEqual(
+    seen.map((s) => s.toldToFinish),
+    [false, false, false, false, false, false, false, false, true, true],
+  );
+});
+
+test("FinalizeLLM：轮次极小时不会一上来就没收工具", async () => {
+  const llm = new FinalizeLLM({ name: "x", chat: async () => OK }, 2);
+  assert.equal(llm.finalizeAt, 2);
 });
