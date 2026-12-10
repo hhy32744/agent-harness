@@ -1,0 +1,370 @@
+/**
+ * 评测接入测试。
+ *
+ * 分两层：
+ *   - 纯函数层：附件解析、脱敏、路径边界、参数解析 —— 这些错了会静默泄露凭据或越界写文件；
+ *   - 进程层：真的起一个假模型服务，用 spawn 跑 entry.js，逐条核对平台的硬契约
+ *     （stdout 只有一对标记、JSON 三字段、轨迹每行合法、产物可读、退出码正确）。
+ *
+ * 进程层不用 spawnSync：同步阻塞会让同进程里的 mock 服务无法响应，直接死锁。
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { test } from "node:test";
+import { parseArgv, UsageError } from "../src/cli/args";
+import { Redactor, extractAttachments, isSignedUrl, stripSignedQuery } from "../src/bench/redact";
+import { createBenchTools, resolveInside } from "../src/bench/tools";
+import { TraceWriter } from "../src/bench/trace";
+import { runBench } from "../src/bench/runner";
+import type { AssistantMessage, Message } from "../src/types";
+
+// ---------------------------------------------------------------- 纯函数层
+
+test("extractAttachments：按出现顺序编号，图片与文件都算，重复 URL 只编一次", () => {
+  const prompt = [
+    "核对发票金额和清单是否一致。",
+    "![附件 1](https://example.org/invoice.png?X-Amz-Signature=abc)",
+    "[附件 2](https://example.org/items.csv?sig=dead)",
+    "再看一遍 [附件 2](https://example.org/items.csv?sig=dead)",
+  ].join("\n");
+
+  const list = extractAttachments(prompt);
+  assert.equal(list.length, 2);
+  assert.equal(list[0]!.index, 1);
+  assert.equal(list[0]!.kind, "image");
+  assert.equal(list[1]!.index, 2);
+  assert.equal(list[1]!.kind, "file");
+});
+
+test("Redactor：整段 markdown 换成编号，签名链接只留 origin+path，凭据抹掉", () => {
+  const prompt = "看图 ![附件 1](https://a.example/x.png?X-Amz-Signature=s1) 和 [附件 2](https://b.example/y.csv?sig=s2)";
+  const redactor = new Redactor({ secrets: ["sk-live-abcdef123456"], attachments: extractAttachments(prompt) });
+
+  const out = redactor.text(
+    `结果见 ![附件 1](https://a.example/x.png?X-Amz-Signature=s1) 与 https://c.example/z?token=leak&id=7\nkey=sk-live-abcdef123456`,
+  );
+  assert.match(out, /\[附件 1\]/);
+  assert.doesNotMatch(out, /X-Amz-Signature/);
+  assert.doesNotMatch(out, /token=leak/);
+  assert.match(out, /https:\/\/c\.example\/z/);
+  assert.doesNotMatch(out, /sk-live-abcdef123456/);
+  assert.match(out, /\[REDACTED\]/);
+});
+
+test("Redactor：短凭据只替换 Bearer 形式，避免误伤正文", () => {
+  const redactor = new Redactor({ secrets: ["demo"] });
+  assert.equal(redactor.text("这个词是 demo，不是凭据"), "这个词是 demo，不是凭据");
+  assert.equal(redactor.text("Authorization: Bearer demo"), "Authorization: Bearer [REDACTED]");
+});
+
+test("isSignedUrl / stripSignedQuery：只对有签名参数的 URL 动手", () => {
+  assert.equal(isSignedUrl("https://x/y.png?Expires=1&Signature=a"), true);
+  assert.equal(isSignedUrl("https://x/y.png?id=1"), false);
+  assert.equal(stripSignedQuery("https://x/y.png?Expires=1&Signature=a"), "https://x/y.png");
+  assert.equal(stripSignedQuery("https://x/y.png?id=1"), "https://x/y.png?id=1");
+});
+
+test("resolveInside：工作目录内放行，`..` 与绝对路径逃逸拒绝", () => {
+  const cwd = join(tmpdir(), "ruoxi-inside");
+  assert.equal(resolveInside(cwd, "answer.txt"), join(cwd, "answer.txt"));
+  assert.equal(resolveInside(cwd, "reports/a.md"), join(cwd, "reports", "a.md"));
+  assert.equal(resolveInside(cwd, "../escape.txt"), null);
+  assert.equal(resolveInside(cwd, "a/../../escape.txt"), null);
+  assert.equal(resolveInside(cwd, join(tmpdir(), "abs.txt")), null);
+});
+
+test("write_file：正常写入成功，越界写入被拒绝", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-tool-"));
+  try {
+    const [write] = createBenchTools({ cwd });
+    const ok = await write!.run({ path: "out/answer.txt", text: "42" }, {} as never);
+    assert.equal(ok.isError, undefined);
+    assert.equal(readFileSync(join(cwd, "out", "answer.txt"), "utf8"), "42");
+
+    const bad = await write!.run({ path: "../escape.txt", text: "x" }, {} as never);
+    assert.equal(bad.isError, true);
+    assert.match(bad.content, /\[scope\]/);
+    assert.equal(existsSync(join(cwd, "..", "escape.txt")), false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("TraceWriter：seq 连续、首条 turn=0、tool 记录带对象参数与结果", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ruoxi-trace-"));
+  const file = join(dir, "trace.jsonl");
+  try {
+    const trace = new TraceWriter(file, new Redactor({ secrets: ["secret-key-123"] }));
+    trace.system("sys");
+    trace.user("hi", 1);
+    trace.assistant("", 1);
+    trace.tool({ name: "write_file", arguments: { path: "a.txt" }, result: "ok", turn: 1, endTime: Date.now() });
+    trace.assistant("done", 2);
+    trace.close();
+
+    const raw = readFileSync(file, "utf8");
+    assert.ok(!raw.includes("\n\n"), "不应有空行");
+    const rows = raw.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rows.length, 5);
+    rows.forEach((r, i) => assert.equal(r.seq, i));
+    assert.equal(rows[0].turn, 0);
+    assert.equal(rows[0].role, "system");
+    assert.equal(rows[2].role, "assistant");
+    assert.equal(rows[2].content, "");
+    assert.equal(rows[3].role, "tool");
+    assert.deepEqual(rows[3].arguments, { path: "a.txt" });
+    assert.equal(typeof rows[3].result, "string");
+    assert.equal(typeof rows[3].time, "number");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseArgv：--baseurl/--key + prompt 进入评测模式，缺参时报用法错误", () => {
+  const cmd = parseArgv(["--baseurl", "https://m/v1", "--key", "k", "prompt", "做一道题"]);
+  assert.equal(cmd.kind, "prompt");
+  if (cmd.kind !== "prompt") return;
+  assert.deepEqual(cmd.bench, { baseUrl: "https://m/v1", key: "k" });
+  assert.equal(cmd.task, "做一道题");
+
+  assert.throws(() => parseArgv(["--baseurl", "https://m/v1", "prompt", "x"]), UsageError);
+  assert.throws(() => parseArgv(["--key", "k", "prompt", "x"]), UsageError);
+
+  // 普通的 --base-url 不触发评测模式
+  const plain = parseArgv(["--base-url", "https://m/v1", "prompt", "x"]);
+  assert.equal(plain.kind, "prompt");
+  if (plain.kind === "prompt") assert.equal(plain.bench, undefined);
+});
+
+// ---------------------------------------------------------------- 进程层
+
+interface MockModel {
+  url: string;
+  close(): Promise<void>;
+  auth: string[];
+}
+
+/** 假的 OpenAI 兼容服务：第一轮让模型写文件，第二轮收尾 */
+async function startMockModel(): Promise<MockModel> {
+  const auth: string[] = [];
+  const server: Server = createServer((req, res) => {
+    const url = req.url ?? "";
+    auth.push(`${req.method} ${url} ${req.headers["authorization"] ?? ""}`);
+
+    if (req.method === "GET" && url.endsWith("/models")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ object: "list", data: [{ id: "mock-model-v1" }] }));
+      return;
+    }
+    if (req.method !== "POST" || !url.endsWith("/chat/completions")) {
+      res.writeHead(404).end("not found");
+      return;
+    }
+
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "{}") as { messages?: Array<{ role: string }> };
+      const toolSeen = (parsed.messages ?? []).some((m) => m.role === "tool");
+      const message = toolSeen
+        ? { role: "assistant", content: "19 与 23 的和是 42，已写入 answer.txt。" }
+        : {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: { name: "write_file", arguments: JSON.stringify({ path: "answer.txt", text: "42" }) },
+              },
+            ],
+          };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "x", object: "chat.completion", choices: [{ index: 0, message }] }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}/v1`,
+    auth,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+interface CliRun {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runCli(args: string[], cwd: string): Promise<CliRun> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, { cwd });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`子进程超时；stdout=${stdout.slice(0, 400)} stderr=${stderr.slice(0, 400)}`));
+    }, 60_000);
+
+    child.stdout.on("data", (d: Buffer) => (stdout += d.toString("utf8")));
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve({ status, stdout, stderr });
+    });
+  });
+}
+
+const ENTRY = join(__dirname, "..", "src", "cli", "entry.js");
+
+test("端到端：command 契约、hb_result、产物与轨迹全部合规", async () => {
+  const mock = await startMockModel();
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-e2e-"));
+  const key = "test-key-abcdef123456";
+  try {
+    const run = await runCli(
+      [ENTRY, "--baseurl", mock.url, "--key", key, "prompt", "求 19 与 23 的和，并把结果写入 answer.txt。"],
+      cwd,
+    );
+
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(run.stdout.trim().startsWith("<hb_result>"), "标记外不允许有日志");
+    assert.ok(run.stdout.trim().endsWith("</hb_result>"));
+    assert.equal(run.stdout.match(/<hb_result>/g)?.length, 1);
+    assert.equal(run.stdout.match(/<\/hb_result>/g)?.length, 1);
+
+    const inner = run.stdout.slice(run.stdout.indexOf("<hb_result>") + 11, run.stdout.lastIndexOf("</hb_result>")).trim();
+    const payload = JSON.parse(inner) as {
+      answer: string;
+      outputs: Array<{ path: string; content: string }>;
+      trace: string;
+    };
+    assert.deepEqual(Object.keys(payload).sort(), ["answer", "outputs", "trace"]);
+    assert.equal(typeof payload.answer, "string");
+    assert.match(payload.answer, /42/);
+    assert.ok(isAbsolute(payload.trace), "trace 必须是绝对路径");
+    assert.ok(payload.trace.endsWith(".jsonl"));
+
+    assert.equal(payload.outputs.length, 1);
+    assert.equal(payload.outputs[0]!.path, "answer.txt");
+    assert.ok(payload.outputs[0]!.content.trim().length > 0, "产物简介不能为空");
+    assert.equal(readFileSync(join(cwd, "answer.txt"), "utf8"), "42");
+
+    // 轨迹逐行校验
+    const rows = readFileSync(payload.trace, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(rows.length >= 3);
+    rows.forEach((r, i) => assert.equal(r.seq, i));
+    assert.equal(rows[0].role, "system");
+    assert.equal(rows[0].turn, 0);
+    const toolRow = rows.find((r) => r.role === "tool");
+    assert.ok(toolRow, "工具调用必须留痕");
+    assert.equal(toolRow.name, "write_file");
+    assert.equal(typeof toolRow.arguments, "object");
+    assert.equal(typeof toolRow.result, "string");
+    assert.equal(rows[rows.length - 1].role, "assistant");
+    assert.ok(rows[rows.length - 1].content.length > 0);
+
+    // 凭据零泄露
+    assert.ok(!run.stdout.includes(key));
+    assert.ok(!run.stderr.includes(key));
+    assert.ok(!readFileSync(payload.trace, "utf8").includes(key));
+    assert.ok(mock.auth.some((line) => line.includes(`Bearer ${key}`)), "凭据应只出现在请求头");
+  } finally {
+    await mock.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("端到端：模型不可达时仍输出合法结果块，并以非零码退出", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-fail-"));
+  try {
+    const run = await runCli(
+      [ENTRY, "--baseurl", "http://127.0.0.1:9/v1", "--key", "test-key-abcdef", "prompt", "随便答一句"],
+      cwd,
+    );
+    assert.equal(run.status, 1);
+    assert.ok(run.stdout.includes("<hb_result>"));
+    const inner = run.stdout.slice(run.stdout.indexOf("<hb_result>") + 11, run.stdout.lastIndexOf("</hb_result>")).trim();
+    const payload = JSON.parse(inner) as { answer: string; outputs: unknown[]; trace: string };
+    assert.equal(typeof payload.answer, "string");
+    assert.deepEqual(payload.outputs, []);
+    assert.ok(existsSync(payload.trace));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- 直接调 runner
+
+/** 脚本化 LLM：按调用次数返回固定动作，避免测试依赖网络 */
+function scriptedLLM(steps: AssistantMessage[]): { chat: () => Promise<AssistantMessage>; calls: Message[][] } {
+  const calls: Message[][] = [];
+  let i = 0;
+  return {
+    calls,
+    chat: async () => {
+      const step = steps[Math.min(i, steps.length - 1)]!;
+      i += 1;
+      return step;
+    },
+  };
+}
+
+test("runBench：无模型名时回退 default，附件链接不出现在轨迹里", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-run-"));
+  try {
+    const llm = scriptedLLM([
+      { role: "assistant", content: "", toolCalls: [] },
+    ]);
+    const task = "核对清单。\n![附件 1](https://example.org/a.png?X-Amz-Signature=topsecret)\n[附件 2](https://example.org/b.csv?sig=topsecret)";
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      task,
+      cwd,
+      llm: { name: "scripted", chat: llm.chat },
+      log: () => {},
+    });
+
+    assert.equal(result.meta.attachments, 2);
+    assert.equal(result.outputs.length, 0);
+    const trace = readFileSync(result.trace, "utf8");
+    assert.match(trace, /\[附件 1\]/);
+    assert.match(trace, /\[附件 2\]/);
+    assert.doesNotMatch(trace, /topsecret/);
+    assert.doesNotMatch(trace, /example\.org/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("runBench：模型在答复里粘贴凭据，answer 也会被脱敏", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-answer-"));
+  try {
+    const key = "sk-test-999888777";
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: key,
+      task: "报个到",
+      cwd,
+      llm: { name: "scripted", chat: async () => ({ role: "assistant", content: `我的凭据是 ${key}`, toolCalls: [] }) },
+      log: () => {},
+    });
+    assert.doesNotMatch(result.answer, new RegExp(key));
+    assert.match(result.answer, /\[REDACTED\]/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

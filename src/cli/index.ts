@@ -18,6 +18,8 @@ import { formatRead, readUrl } from "./read";
 import { formatOutcome, runPromptTask, toJson } from "./prompt";
 import { formatDoctor, runDoctor } from "./doctor";
 import { buildRemoteCommand, buildSshArgv, runSsh } from "./remote";
+import { runBench } from "../bench/runner";
+import { describeError } from "../types";
 
 export interface CliIO {
   out(line?: string): void;
@@ -77,6 +79,10 @@ export async function main(argv: readonly string[], options: CliOptions = {}): P
       return runPresetCommand(command.operation, env, io, command.options.json);
 
     case "prompt":
+      // 带 --baseurl/--key 时走评测通道：一题一进程，stdout 只留结果块
+      if (command.bench) {
+        return runBenchCommand(command.task, command.bench, command.options, env, io);
+      }
       return runPromptCommand(command.task, command.options, env, io);
 
     case "read":
@@ -193,6 +199,45 @@ async function runPromptCommand(
   }
 
   return outcome.result.status === "completed" ? EXIT_OK : EXIT_FAIL;
+}
+
+/**
+ * 评测通道：平台契约要求的输出纪律都在这里收口。
+ * stdout 只允许出现一对 <hb_result> 与其间的 JSON，进度一律写 stderr ——
+ * 混一行日志进结果块，整题就判 output_error。
+ */
+async function runBenchCommand(
+  task: string,
+  bench: { baseUrl: string; key: string },
+  options: RunOptions,
+  env: NodeJS.ProcessEnv,
+  io: CliIO,
+): Promise<number> {
+  let result;
+  try {
+    result = await runBench({
+      baseUrl: bench.baseUrl,
+      apiKey: bench.key,
+      task,
+      env,
+      model: options.model,
+      maxTurns: options.maxTurns,
+      maxToolCalls: options.maxToolCalls,
+      log: (line) => io.err(line),
+    });
+  } catch (err) {
+    io.err(`ruoxi: 评测任务异常：${describeError(err)}`);
+    return EXIT_FAIL;
+  }
+
+  for (const warning of result.meta.warnings) io.err(`[bench] 警告：${warning}`);
+
+  const payload = { answer: result.answer, outputs: result.outputs, trace: result.trace };
+  io.out("<hb_result>");
+  io.out(JSON.stringify(payload, null, 2));
+  io.out("</hb_result>");
+
+  return result.meta.status === "completed" ? EXIT_OK : EXIT_FAIL;
 }
 
 /**

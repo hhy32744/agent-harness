@@ -45,7 +45,13 @@ export type PresetAction =
 export type Command =
   | { kind: "chat"; options: RunOptions }
   | { kind: "tui"; options: RunOptions }
-  | { kind: "prompt"; task: string; options: RunOptions }
+  | {
+      kind: "prompt";
+      task: string;
+      options: RunOptions;
+      /** 评测模式：带上平台给的端点与临时凭据，跑完输出 hb_result 并退出 */
+      bench?: { baseUrl: string; key: string };
+    }
   | { kind: "read"; url: string; raw: boolean; full: boolean; maxBytes?: number; options: RunOptions }
   | { kind: "doctor"; json: boolean; strict: boolean; options: RunOptions }
   | { kind: "remote"; host: string; prompt?: string; options: RunOptions }
@@ -63,6 +69,9 @@ export function version(): string {
 const VALUE_FLAGS = new Set([
   "model",
   "base-url",
+  // 平台契约里的写法是 --baseurl（没有连字符），两种都收
+  "baseurl",
+  "key",
   "allow-host",
   "tools",
   "max-turns",
@@ -253,6 +262,20 @@ export function parseArgv(argv: readonly string[]): Command {
     case "prompt": {
       const task = rest.join(" ").trim();
       if (!task) throw new UsageError("prompt 需要任务文本", '例如 ruoxi prompt "抓取 example.com 首页并总结"');
+
+      // 评测模式：--key 存在，或用了平台契约里的 --baseurl（无连字符）就算。
+      // 单独用 --base-url 仍是普通模式，不会误触发。
+      const benchKey = str(flags, "key");
+      const benchUrl = str(flags, "baseurl") ?? str(flags, "base-url");
+      if (benchKey !== undefined || str(flags, "baseurl") !== undefined) {
+        if (!benchUrl) {
+          throw new UsageError("评测模式缺少模型地址", '例如 ruoxi --baseurl "https://.../v1" --key "..." prompt "..."');
+        }
+        if (!benchKey) {
+          throw new UsageError("评测模式缺少临时凭据", '例如 ruoxi --baseurl "https://.../v1" --key "..." prompt "..."');
+        }
+        return { kind: "prompt", task, options, bench: { baseUrl: benchUrl, key: benchKey } };
+      }
       return { kind: "prompt", task, options };
     }
 
@@ -299,6 +322,8 @@ export const HELP_TEXT = `ruoxi —— 由大模型驱动的网页爬取 agent
   ruoxi tui                              终端界面（banner / 工具时间线 / 状态栏 / 会话落盘）
   ruoxi preset [list|use <id>|on <id>|off <id>|export|import <file>]  管理智能体预设
   ruoxi prompt "<任务文本>"               启动一个非交互任务，跑完打印结果
+  ruoxi --baseurl <地址> --key <凭据> prompt "<任务文本>"
+                                          评测模式：跑完一道题，输出 <hb_result> JSON 后退出
   ruoxi read <url>                       直接读一个网页并打印正文（不调用模型，不需要 key）
   ruoxi doctor                           检查 Node / 密钥 / 模型端点 / 目录 / 工具 / SSH
   ruoxi remote <host> [--prompt "<文本>"] 在远端执行任务（走 ssh，不带 --prompt 则开远端交互）
@@ -307,6 +332,12 @@ read 专用参数：
   --raw                   打印原始 HTML，不做正文提取
   --full                  不截断正文（默认只显示前 4000 字符）
   --max-bytes <n>         最多读多少字节，默认 262144，上限 524288
+
+评测（headless）参数：
+  --baseurl <url>         模型服务地址，请求发往 <url>/chat/completions
+  --key <凭据>            临时凭据，走 Authorization: Bearer；不会出现在任何输出里
+                          与 prompt 一起使用时进入评测模式：工作目录内跑完一题，
+                          写出 trace.jsonl，并在 stdout 输出 <hb_result> 结果块
 
 通用参数：
   --model <name>          模型名，默认取 RUOXI_MODEL / DEEPSEEK_MODEL，再退到 deepseek-chat

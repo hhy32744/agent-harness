@@ -19,3 +19,12 @@ Thumbs.db
 .env
 .env.*
 *.local
+
+# 评测平台 Runner（本地下载的二进制，不入库）
+harness-bench.exe
+harness-bench
+
+# Windows 评测入口（本机生成，不入库）
+ruoxi.exe
+scripts/sea-prep.blob
+scripts/sea-config.json

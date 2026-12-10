@@ -149,11 +149,31 @@ ssh -- <host> 'ruoxi prompt ... --allow-host ...'
 
 > 之所以不用"远端 agent 服务 + HTTP 回传"：那需要一个常驻进程、一套鉴权和版本兼容；而 `ssh host cmd` 已经解决了认证与传输，运维成本最低。
 
+## 7. 评测接入：`--baseurl` + `--key` + `prompt`
+
+平台（Harness Bench）按固定契约启动 Agent，`ruoxi` 直接支持，不需要再包一层脚本：
+
+```bash
+ruoxi \
+--baseurl "https://bench.ainami.tech/model/v1" \
+--key     "<临时凭据>" \
+prompt    "<完整提示词>"
+```
+
+- 三组参数全必填，顺序不限；`--baseurl` 也接受 `--base-url` 写法。
+- 进入 headless 模式后：在工作目录内跑完一题，写出 `trace.jsonl`，stdout 只留一对 `<hb_result>` 包裹的 JSON，然后退出。
+- 进度与警告写 stderr；临时凭据不会出现在 stdout、stderr 或轨迹里。
+- 一题一进程，不读 stdin、不需要任何交互。
+
+契约细节（轨迹字段、产物提交、脱敏规则、自测方法与排查表）见 [接入评测平台](bench.md)。
+
 ## 8. 参数表
 
 | 参数 | 适用 | 说明 |
 | --- | --- | --- |
 | `--model <name>` | 全部 | 默认 `RUOXI_MODEL` → `DEEPSEEK_MODEL` → `deepseek-chat` |
+| `--baseurl <url>` | 评测模式：模型服务地址，请求发往 `<url>/chat/completions` |
+| `--key <凭据>` | 评测模式：临时凭据，走 `Authorization: Bearer`，输出与轨迹里会自动抹掉 |
 | `--base-url <url>` | 全部 | OpenAI 兼容端点，默认 `https://api.deepseek.com` |
 | `--allow-host <hosts>` | 全部 | 抓取主机白名单，逗号分隔，支持 `*.example.com`；也接受整条 URL（自动取主机名） |
 | `--tools <names>` | 全部 | 默认 `web_search,web_fetch,extract_links,extract_images,save_markdown` |
@@ -328,7 +348,7 @@ ruoxi preset import list.json      # 导入清单，只更新本地已有 id
 | --- | --- |
 | 0 | 成功（`doctor` 无 fail；`--strict` 时无 warn；`read` 拿到 2xx） |
 | 1 | 任务未完成（`max_turns` / `tool_budget` / `error`）；doctor 有 fail；`read` 非 2xx 或被白名单拒绝 |
-| 2 | 用法错误：未知子命令、缺任务文本、缺 URL、未知参数、缺少模型密钥 |
+| 2 | 用法错误：未知子命令、缺任务文本、缺 URL、未知参数、缺少模型密钥、评测模式缺 `--baseurl`/`--key` |
 
 ## 12. 已知限制
 

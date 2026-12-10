@@ -6,7 +6,7 @@
 
 一个由大模型驱动、可约束的网页爬取 Agent。当前交付的是它的最小可运行内核：消息协议、工具执行、会话记录、作用域与 agent 主循环。不依赖框架、不引第三方运行时库，只用 TypeScript + Node 内置能力。
 
-`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `76 / 76 测试通过` · `ISC`
+`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `90 / 90 测试通过` · `ISC`
 
 ---
 
@@ -96,7 +96,7 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 | `npm run build` | `tsc` 编译到 `build/` |
 | `npm run typecheck` | 只做类型检查，不产出文件 |
 | `npm run verify` | 类型检查 + 全量测试 |
-| `npm test` | 编译 + 运行 76 个用例 |
+| `npm test` | 编译 + 运行 90 个用例 |
 | `npm run ruoxi` | 编译后启动 `ruoxi`（不带参数即交互聊天） |
 | `npm run doctor` | 编译后跑一次环境与配置检查 |
 | `npm run demo` | 离线端到端闭环 |
@@ -139,6 +139,17 @@ ruoxi remote 4090 --prompt "查看 GPU 状态"  # 远端跑同一个 prompt，�
 npm run build && npm link   # 之后可在任意目录调用 ruoxi；不装就用 npm run ruoxi -- <参数>
 ```
 
+评测平台要求的 headless 形态也是同一条命令——带上平台给的端点与临时凭据就进入"一题一进程"模式：
+
+```bash
+ruoxi --baseurl "https://bench.ainami.tech/model/v1" --key "<临时凭据>" \
+      prompt "核对发票金额和清单是否一致。![附件 1](https://example.org/invoice.png)"
+# stdout 只输出一对 <hb_result> JSON，退出码 0；进度全在 stderr
+```
+
+Windows 上 Runner 只能直接启动 `.exe`（不认 npm 的 `.cmd` shim），先 `npm run build:exe`，
+跑分时用 `-- ./ruoxi.exe`。细节见 [接入评测平台](docs/bench.md)。
+
 ```
 $ ruoxi
 ruoxi 0.1.0 | model=deepseek-chat | endpoint=https://api.deepseek.com | 主机=未限制 | 工具=4
@@ -160,7 +171,8 @@ ruoxi> 搜一下 4090 的显存规格
 - **`doctor` 分三档而不是二值**：缺密钥、搜索端点不通只 `warn`（离线能力仍可用），密钥被拒或目录不可写才 `fail`。默认退出码 0，加 `--strict` 才让警告也返回非 0 —— 这样它能直接当 CI 冒烟检查。
 - **`remote` 就是一条 ssh**：`ssh -- <host> 'ruoxi prompt ...'`，不做常驻服务、不做端口转发；主机名直接用 `~/.ssh/config` 的别名，任务文本经单引号转义后作为参数传递。
 
-完整参数表、`/` 命令、退出码与已知限制见 [命令行 ruoxi](docs/cli.md)。
+完整参数表、`/` 命令、退出码与已知限制见 [命令行 ruoxi](docs/cli.md)；
+评测接入的契约、轨迹格式与自测方法见 [接入评测平台](docs/bench.md)。
 
 ## 项目结构
 
@@ -181,7 +193,7 @@ agent-harness/
 │  ├─ cli.ts                   端到端闭环（demo / demo:live）
 │  ├─ mock-site.ts             本地 mock 站点
 │  └─ fetch-basics.ts          底层抓取能力自检（demo:fetch）
-├─ tests/                       ← 76 个用例（core 19 + cli 36 + features 21）
+├─ tests/                       ← 90 个用例（core 19 + cli 38 + features 21 + bench 12）
 ├─ scripts/setup.sh            ← Linux 一键装环境与自检
 ├─ docs/                       ← 架构、命令行、底层能力、开发约定
 ├─ .github/workflows/ci.yml    ← 多平台自动验证

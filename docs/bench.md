@@ -1,0 +1,190 @@
+# 接入评测平台（headless）
+
+平台（Harness Bench）按固定契约启动 Agent：**一次一题、无交互、跑完退出**。
+`ruoxi` 用同一条命令同时满足「交互工具」和「评测程序」两种身份，不需要额外写包装脚本。
+
+```bash
+ruoxi \
+--baseurl "https://bench.ainami.tech/model/v1" \
+--key     "<临时凭据>" \
+prompt    "核对发票金额和清单是否一致。
+![附件 1](https://example.org/invoice.png)
+[附件 2](https://example.org/items.csv)"
+```
+
+- `--baseurl`：模型服务地址，请求发往 `<baseurl>/chat/completions`。
+- `--key`：临时凭据，走 `Authorization: Bearer`；**不会出现在任何输出、日志或轨迹里**。
+- `prompt`：固定子命令，后面只接一个字符串。空格、引号、换行、Markdown 附件链接都原样保留。
+- 三组参数全必填，顺序不限（解析器扫全量 argv），也不需要额外传模型名或交互选项。
+
+装到 PATH 一次即可：
+
+```bash
+cd agent-harness && npm run build && npm link
+# 之后 Runner 里直接写 -- ruoxi
+```
+
+## Windows：Runner 需要一个真正的 `.exe`
+
+`npm link` 在 Windows 上生成的是 `.cmd` shim，而 Runner 是 Go 写的，直接用 CreateProcess
+启动一个可执行文件，不经过 shell —— `.cmd` 会被拒绝（"不是有效的 Win32 应用程序"）。
+
+所以项目额外产出一个真正的 PE 入口：
+
+```bash
+npm run build && npm run build:exe     # 生成 ./ruoxi.exe
+```
+
+它是 Node 官方 SEA 的转发壳：里面只有几十行"把参数转给同目录 build/ 入口"的代码，
+所以 `npm run build` 之后 exe 立刻用上新代码，不必重新打包。
+
+跑分时用**路径**而不是命令名：
+
+```bash
+harness-bench run --data-id <bench@version> -- ./ruoxi.exe
+# 或绝对路径；路径含空格时用双引号包住
+```
+
+`-- ruoxi`（命令名）在 Windows 上会命中 `.cmd`，不要这样写。
+
+## 输出
+
+stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警告都走 stderr。
+
+```
+[bench] status=completed turns=2 tools=1 files=1 trace=5 条 83ms
+<hb_result>
+{
+  "answer": "19 与 23 的和是 42，已写入 answer.txt。",
+  "outputs": [{"path": "answer.txt", "content": "answer.txt（2 字节）：42"}],
+  "trace": "C:\\Users\\hhy\\AppData\\Local\\Temp\\bench-run-1\\trace.jsonl"
+}
+</hb_result>
+```
+
+- `answer`：最终答复（字符串，≤ 1 MiB）。模型若在正文里粘贴了凭据或签名链接，这里也会被脱敏。
+- `outputs`：本次工作目录内新增/被工具写过的普通文件，`path` 用相对路径、`content` 是必填的文字简介。
+- `trace`：轨迹文件的**绝对路径**，扩展名 `.jsonl`。
+
+退出码：`status=completed` → 0；超时、轮次/工具预算用尽、模型报错 → 1。
+即使失败也会尽量输出合法结果块，避免整题连答案都拿不到。
+
+## 模型名怎么定
+
+平台说「模型由平台指定」，但请求体里仍要带 `model` 字段。取值顺序：
+
+1. `--model` / `RUOXI_BENCH_MODEL` / `RUOXI_MODEL`；
+2. 向 `<baseurl>/models` 探测一次，取列表里的第一个 id（5 秒超时，失败不阻塞）；
+3. 都拿不到就填 `default` —— 平台按临时凭据路由时通常忽略该字段。
+
+探测失败只会在 stderr 留一行警告，不会影响作答。
+
+## 轨迹规范
+
+`trace.jsonl` 写在工作目录，UTF-8、每行一个完整 JSON、无空行、无 BOM。
+
+```json
+{"seq":0,"turn":0,"time":1796867509620,"role":"system","content":"你是 ruoxi，..."}
+{"seq":1,"turn":1,"time":1796867509621,"role":"user","content":"求 19 与 23 的和，并把结果写入 answer.txt。"}
+{"seq":2,"turn":1,"time":1796867509629,"role":"assistant","content":""}
+{"seq":3,"turn":1,"time":1796867509630,"role":"tool","name":"write_file","arguments":{"path":"answer.txt","text":"42"},"result":"{\"path\":\"answer.txt\",\"bytes\":2}","end_time":1796867509629}
+{"seq":4,"turn":2,"time":1796867509634,"role":"assistant","content":"19 与 23 的和是 42，已写入 answer.txt。"}
+```
+
+实现上的几个要点：
+
+- `seq` 从 0 连续；`time` 是 Unix 毫秒；系统提示 `turn=0`，用户提示与首轮助手都记 `1`。
+- 只调工具时 `assistant.content` 是空串 —— 这是协议允许的，不要删掉这一行，否则轮次对不上。
+- 每次工具调用**在同一条记录里**写 `name` / `arguments`（对象）/ `result`（字符串），另带 `end_time`。
+- 工具被 scope 拒绝、超时、参数非法也都会记一条 `role=tool`，`result` 是模型能读的错误文本。
+- 超过 3.8 MiB 后停止追加（平台上限 4 MiB），宁可少记也不写半行；丢弃数量会在 stderr 说明。
+
+## 附件与脱敏
+
+提示词里 `![附件 N](链接)` 是图片，`[附件 N](链接)` 是普通文件。轨迹里**只保留编号**：
+
+```
+核对发票金额和清单是否一致。
+[附件 1]
+[附件 2]
+```
+
+发给模型的仍是原始链接（它需要去下载），但所有对外文本都过一遍脱敏器：
+
+1. 整段 Markdown 附件语法 → `[附件 N]`；
+2. 其余 URL 的签名查询串（`X-Amz-*`、`sig`、`token`、`Expires`…）→ 只留 `origin + path`；
+3. `Bearer xxx` 与凭据原文 → `[REDACTED]`。
+
+覆盖范围包括：stdout、stderr、轨迹的 `content` / `arguments` / `result`，以及最终的 `answer`。
+
+## 生成的文件
+
+评测题经常要求「把结果写进 answer.txt」。除了内核原有的 `save_markdown`，评测模式还挂四个工具：
+
+| 工具 | 用途 |
+| --- | --- |
+| `write_file` | 写文本到工作目录，自动建子目录 |
+| `read_file` | 读回刚写的/下载的文件（文本，最多 40 万字节） |
+| `list_files` | 看工作目录里有什么 |
+| `fetch_to_file` | 把附件链接下载成本地文件（二进制也支持） |
+
+四个工具的路径都被钉死在本题工作目录内：`..`、绝对路径逃逸一律拒绝。
+产物收集是「工具写过的 + 工作目录里新增的」，最多 100 个、合计 ≤ 11 MiB；
+简介优先取写入时的正文，其次读文件头 4 KiB，二进制则给「文件名 + 字节数 + 类型」。
+
+## 自测
+
+不需要真实平台，起一个假的 OpenAI 兼容服务就能把契约跑一遍：
+
+```bash
+# 1) 假模型：第一轮让 agent 写文件，第二轮收尾
+cat > /tmp/mock-model.mjs <<'EOF'
+import http from "node:http";
+http.createServer((req, res) => {
+  if (req.url.endsWith("/models")) {
+    return res.end(JSON.stringify({ data: [{ id: "mock-model-v1" }] }));
+  }
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    const toolSeen = (JSON.parse(body).messages ?? []).some((m) => m.role === "tool");
+    const message = toolSeen
+      ? { role: "assistant", content: "42，已写入 answer.txt。" }
+      : { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function",
+          function: { name: "write_file", arguments: '{"path":"answer.txt","text":"42"}' } }] };
+    res.end(JSON.stringify({ choices: [{ index: 0, message }] }));
+  });
+}).listen(8899, "127.0.0.1");
+EOF
+node /tmp/mock-model.mjs &
+
+# 2) 空目录里按 Runner 的方式启动（Windows 用 ./ruoxi.exe，其它平台用 ruoxi）
+mkdir -p /tmp/try && cd /tmp/try
+ruoxi.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
+  prompt "求 19 与 23 的和，并把结果写入 answer.txt。"; echo "exit=$?"
+
+# 3) 自查：标记成对、JSON 三字段、产物可读、轨迹逐行合法
+cat answer.txt && head -3 trace.jsonl
+```
+
+仓库里还带了 12 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
+其中两项是**真子进程 + 真 HTTP 服务**的端到端：一项校验完整契约，另一项校验模型不可达时的降级行为。
+
+## 常见失败与排查
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `output_error`：标记不成对 | 有日志混进 stdout | 只用 `console.error` / stderr；本实现已经把所有进度写到 stderr |
+| `output_error`：轨迹某行格式错误 | 写到一半被截断，或出现了空行 | 不要自己拼 JSONL，用 `src/bench/trace.ts`；它按整行写并在超限时停写 |
+| `output_error`：文件缺失 / 简介为空 | 产物没真的落盘，或只写了绝对路径 | 用 `write_file` 写进工作目录；简介由收集器自动生成，不要手写空串 |
+| 每题都是 `error`，answer 是 `fetch failed` | `--baseurl` 不可达或凭据过期 | `curl <baseurl>/models -H "authorization: Bearer <key>"` 先验 |
+| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `RUOXI_BENCH_MAX_TURNS`（默认 16）；提示词已要求「接近上限立刻收敛」 |
+
+## 环境变量（可选）
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `RUOXI_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
+| `RUOXI_BENCH_TIMEOUT_MS` | 300000 | 单题总预算；到点主动收尾并输出已有结果 |
+| `RUOXI_BENCH_MAX_TURNS` | 16 | agent 最大轮次 |
+| `RUOXI_BENCH_MAX_TOOL_CALLS` | 48 | 单题工具调用上限 |
