@@ -16,6 +16,8 @@ export interface BenchPromptOptions {
   attachmentCount?: number;
   /** 图片是否已随本轮消息直接发送给模型 */
   vision?: boolean;
+  /** 实际发送成功的图片张数 */
+  imageCount?: number;
 }
 
 export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
@@ -43,7 +45,11 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
       : "- 本题没有附件，所有信息要么在题面里，要么需要联网检索。",
     "- 附件链接带签名，只在工具调用里使用一次；不要粘贴到答复、文件名或轨迹里。",
     opts.vision
-      ? "- 本题的图片附件已经随消息直接发送给你，可以直接看图；不要用 fetch_to_file / read_file 去读图片（读二进制只会报错）。"
+      ? [
+          `- 本题的 ${opts.imageCount ?? 1} 张图片附件已经直接随消息发给你（多模态），你能看清图中文字；不要用 fetch_to_file / read_file 去读图片（读二进制只会报错）。`,
+          "- 答案就在图里时，直接从图上读出来回答（编号、名称、日期、符号大小写都要照抄），不要用文字搜索去猜。",
+          "- 图只是线索（索引卡、目录、封面）时，先把图中的关键文字记在答复草稿里，再联网核实；后续轮次若看不到图，就以这些记录为准。",
+        ].join("\n")
       : "- 图片没有随消息发送：先用 fetch_to_file 下载，但你读不出像素内容，不要编造图中细节。",
     "- 如果你实际看不到图片内容，直接说明，不要假装看过；基于能确认的信息作答。",
     "",

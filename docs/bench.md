@@ -119,6 +119,22 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 覆盖范围包括：stdout、stderr、轨迹的 `content` / `arguments` / `result`，以及最终的 `answer`。
 
+## 多模态（图片附件）
+
+平台的第一题就是「看索引卡作答」：答案线索只存在于像素里，纯文本 agent 搜多少次都只能猜。
+所以图片走的是**视觉通道**，不是文件通道：
+
+- 开跑前把 `![附件 N](链接)` 下载成 data URL，随第一条 user 消息以 `image_url`（`detail: high`）发给模型；
+- 图片不会写进工作目录，也不该用 `fetch_to_file` / `read_file` 去读（读二进制只会报错），提示词里已经说明；
+- 单张 ≤ 6 MiB、最多 4 张、合计 ≤ 12 MiB；下载失败的图片会在 user 消息里留一句说明，避免模型假装看过；
+- **小的图（合计 ≤ 3 MiB）每轮都随消息重发**——第二轮回合模型本来已经看不到那张索引卡了，
+  这是实测最容易丢分的地方；几 MB 的大图才退化为「仅首轮发送」，省 token；
+- 模型若以 4xx 拒绝 `content` 数组，`VisionLLM` 自动退回纯文本，并在 `warning` 里说明；
+  **网络抖动/5xx 不算拒绝**：先带图重试一次，仍失败才降级——否则一次超时会让整题失去视觉；
+- 降级后 user 消息会补一句「图片无法查看」，提示词也要求模型如实说明，不许编造图中细节。
+
+平台模型（`deepseek-v4.1-flash`）实测支持 `image_url`，一张索引卡连同问题约 336 prompt tokens。
+
 ## 生成的文件
 
 评测题经常要求「把结果写进 answer.txt」。除了内核原有的 `save_markdown`，评测模式还挂四个工具：
@@ -169,7 +185,7 @@ ruoxi.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
 cat answer.txt && head -3 trace.jsonl
 ```
 
-仓库里还带了 12 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
+仓库里还带了 21 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
 其中两项是**真子进程 + 真 HTTP 服务**的端到端：一项校验完整契约，另一项校验模型不可达时的降级行为。
 
 ## 常见失败与排查

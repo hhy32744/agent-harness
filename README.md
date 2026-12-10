@@ -150,6 +150,10 @@ ruoxi --baseurl "https://bench.ainami.tech/model/v1" --key "<临时凭据>" \
 Windows 上 Runner 只能直接启动 `.exe`（不认 npm 的 `.cmd` shim），先 `npm run build:exe`，
 跑分时用 `-- ./ruoxi.exe`。细节见 [接入评测平台](docs/bench.md)。
 
+题目带图时走视觉通道：`![附件 N](链接)` 会被下载成 data URL，跟第一条 user 消息一起
+以 `image_url` 发给模型（不是丢给 `fetch_to_file` 去读二进制）。小图每轮都重发，免得
+模型第二轮就"忘图"；模型若以 4xx 拒绝图片，自动退回纯文本并如实说明，不会整题挂掉。
+
 ```
 $ ruoxi
 ruoxi 0.1.0 | model=deepseek-chat | endpoint=https://api.deepseek.com | 主机=未限制 | 工具=4
@@ -193,7 +197,7 @@ agent-harness/
 │  ├─ cli.ts                   端到端闭环（demo / demo:live）
 │  ├─ mock-site.ts             本地 mock 站点
 │  └─ fetch-basics.ts          底层抓取能力自检（demo:fetch）
-├─ tests/                       ← 90 个用例（core 19 + cli 38 + features 21 + bench 12）
+├─ tests/                       ← 99 个用例（core 19 + cli 38 + features 21 + bench 21）
 ├─ scripts/setup.sh            ← Linux 一键装环境与自检
 ├─ docs/                       ← 架构、命令行、底层能力、开发约定
 ├─ .github/workflows/ci.yml    ← 多平台自动验证

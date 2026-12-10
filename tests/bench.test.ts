@@ -21,6 +21,7 @@ import { Redactor, extractAttachments, isSignedUrl, stripSignedQuery } from "../
 import { createBenchTools, resolveInside } from "../src/bench/tools";
 import { TraceWriter } from "../src/bench/trace";
 import { runBench } from "../src/bench/runner";
+import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import type { AssistantMessage, Message } from "../src/types";
 
 // ---------------------------------------------------------------- 纯函数层
@@ -424,4 +425,170 @@ test("runBench：模型在答复里粘贴凭据，answer 也会被脱敏", async
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------- 多模态
+
+/** 一张 4 字节的假 PNG，够用来验证 data URL 与体积统计 */
+const FAKE_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+function imagePrompt(): string {
+  return "按索引卡作答。\n![附件 1](https://a.example/index.png)\n[附件 2](https://a.example/list.csv)";
+}
+
+test("loadImages：图片转 data URL，非图片附件不误抓，失败给出可读说明", async () => {
+  const attachments = extractAttachments(imagePrompt());
+  const fakeFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith("index.png")) return new Response(FAKE_PNG, { headers: { "content-type": "image/png" } });
+    return new Response("gone", { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const result = await loadImages(attachments, fakeFetch);
+  assert.equal(result.images.length, 1);
+  assert.equal(result.images[0]!.index, 1);
+  assert.equal(result.bytes, FAKE_PNG.byteLength);
+  assert.match(result.images[0]!.dataUrl, /^data:image\/png;base64,/);
+  assert.deepEqual(result.notes, []);
+
+  // 404 的那张要留下说明，而不是静默丢掉
+  const broken = await loadImages(
+    extractAttachments("看图 ![附件 1](https://a.example/missing.png)"),
+    fakeFetch,
+  );
+  assert.equal(broken.images.length, 0);
+  assert.match(broken.notes[0]!, /HTTP 404/);
+});
+
+test("buildUserContent：有图返回多模态数组，无图仍是纯字符串", () => {
+  const images = [{ index: 1, dataUrl: "data:image/png;base64,AAAA", bytes: 4, contentType: "image/png" }];
+  const withImage = buildUserContent("看图答题", images, ["附件 2 下载失败"]);
+  assert.ok(Array.isArray(withImage));
+  assert.equal(withImage[0]!.type, "text");
+  assert.match((withImage[0] as { text: string }).text, /附件 2 下载失败/);
+  assert.equal(withImage[1]!.type, "image_url");
+
+  assert.equal(buildUserContent("纯文字题", [], []), "纯文字题");
+});
+
+interface CapturedCall {
+  hasImage: boolean;
+  text: string;
+}
+
+function capturingLLM(
+  reply: (call: number) => Promise<AssistantMessage>,
+): { llm: { name: string; chat: (req: { messages: Message[]; tools: [] }) => Promise<AssistantMessage> }; calls: CapturedCall[] } {
+  const calls: CapturedCall[] = [];
+  let n = 0;
+  return {
+    calls,
+    llm: {
+      name: "capturing",
+      chat: async (req) => {
+        const user = req.messages.find((m) => m.role === "user");
+        const content = user ? user.content : "";
+        calls.push({
+          hasImage: typeof content !== "string" && content.some((p) => p.type === "image_url"),
+          text:
+            typeof content === "string"
+              ? content
+              : content.map((p) => (p.type === "text" ? p.text : "")).join(""),
+        });
+        n += 1;
+        return reply(n);
+      },
+    },
+  };
+}
+
+const IMAGE_MSG = (): Message[] => [
+  {
+    role: "user",
+    content: buildUserContent("按索引卡作答", [
+      { index: 1, dataUrl: "data:image/png;base64,AAAA", bytes: 4, contentType: "image/png" },
+    ]),
+  },
+];
+
+const OK: AssistantMessage = { role: "assistant", content: "好", toolCalls: [] };
+
+test("VisionLLM：小图每轮都带着，模型不会第二轮就忘图", async () => {
+  const cap = capturingLLM(async () => OK);
+  const llm = new VisionLLM(cap.llm as never, true);
+
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+
+  assert.deepEqual(
+    cap.calls.map((c) => c.hasImage),
+    [true, true],
+  );
+  assert.equal(llm.visionAvailable, true);
+});
+
+test("VisionLLM：大图只发首轮，之后用占位说明替代", async () => {
+  const cap = capturingLLM(async () => OK);
+  const llm = new VisionLLM(cap.llm as never, true, { keepEveryTurn: false });
+
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+
+  assert.deepEqual(
+    cap.calls.map((c) => c.hasImage),
+    [true, false],
+  );
+  assert.match(cap.calls[1]!.text, /不重复传输/);
+});
+
+test("VisionLLM：4xx 判为不支持图片，降级后不再发图并提示模型", async () => {
+  const fallbacks: string[] = [];
+  const cap = capturingLLM(async (n) => {
+    if (n === 1) throw new Error("LLM HTTP 400 Bad Request: unsupported content type image_url");
+    return OK;
+  });
+  const llm = new VisionLLM(cap.llm as never, true, { onFallback: (r) => fallbacks.push(r) });
+
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+
+  assert.equal(llm.visionAvailable, false);
+  assert.equal(fallbacks.length, 1);
+  assert.match(fallbacks[0]!, /400/);
+  // 第一次 4xx + 降级重发一次 + 第二轮回合一次
+  assert.equal(cap.calls.length, 3);
+  assert.deepEqual(
+    cap.calls.map((c) => c.hasImage),
+    [true, false, false],
+  );
+  assert.match(cap.calls[1]!.text, /图片无法查看/);
+});
+
+test("VisionLLM：网络抖动不算不支持图片，带图重试一次就成功", async () => {
+  const cap = capturingLLM(async (n) => {
+    if (n === 1) throw new TypeError("fetch failed");
+    return OK;
+  });
+  const llm = new VisionLLM(cap.llm as never, true);
+
+  await llm.chat({ messages: IMAGE_MSG(), tools: [] });
+
+  assert.equal(llm.visionAvailable, true);
+  assert.deepEqual(
+    cap.calls.map((c) => c.hasImage),
+    [true, true],
+  );
+});
+
+test("isVisionRejection / stripImages：只把 4xx 当协议拒绝，降级时保留正文", () => {
+  assert.equal(isVisionRejection(new Error("LLM HTTP 400 Bad Request")), true);
+  assert.equal(isVisionRejection(new Error("LLM HTTP 422 Unprocessable")), true);
+  assert.equal(isVisionRejection(new Error("LLM HTTP 429 Too Many Requests")), false);
+  assert.equal(isVisionRejection(new Error("LLM HTTP 503 Service Unavailable")), false);
+  assert.equal(isVisionRejection(new TypeError("fetch failed")), false);
+
+  const stripped = stripImages({ messages: IMAGE_MSG(), tools: [] });
+  const user = stripped.messages[0]!;
+  assert.equal(typeof user.content, "string");
+  assert.match(user.content as string, /按索引卡作答/);
 });

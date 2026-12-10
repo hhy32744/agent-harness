@@ -26,7 +26,7 @@ import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
 import { createBenchTools, type Artifact } from "./tools";
 import { TraceWriter } from "./trace";
-import { buildUserContent, loadImages, VisionLLM } from "./vision";
+import { REATTACH_LIMIT_BYTES, buildUserContent, loadImages, VisionLLM } from "./vision";
 
 const DEFAULTS = {
   // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上；
@@ -190,8 +190,19 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const imageLoad =
     attachments.some((a) => a.kind === "image")
       ? await loadImages(attachments, fetchImpl, AbortSignal.timeout(20_000))
-      : { images: [], notes: [] as string[] };
-  const llm = imageLoad.images.length > 0 ? new VisionLLM(baseLlm, true) : baseLlm;
+      : { images: [], notes: [] as string[], bytes: 0 };
+  const llm =
+    imageLoad.images.length > 0
+      ? new VisionLLM(baseLlm, true, {
+          // 几十 KB 的索引卡每轮重发几乎不花 token，却能让模型一直"看得见"；
+          // 只有几 MB 的大图才退化为仅首轮发送。
+          keepEveryTurn: imageLoad.bytes <= REATTACH_LIMIT_BYTES,
+          onFallback: (reason) => {
+            warnings.push(`模型不接受图片输入，已退回纯文本（${reason}）`);
+            log(`[bench] vision 降级：${reason}`);
+          },
+        })
+      : baseLlm;
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES], {
@@ -224,6 +235,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     maxToolCalls: scope.policy.maxToolCalls,
     attachmentCount: attachments.length,
     vision: imageLoad.images.length > 0,
+    imageCount: imageLoad.images.length,
   });
 
   // ---- 产物：记录"开工前有哪些文件"，收工时只报新增/被写过的 ----
