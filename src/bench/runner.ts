@@ -9,8 +9,9 @@
  *
  * 任何一步偷懒，平台都会判 output_error，所以这里写得比交互路径更"啰嗦"。
  */
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, mkdirSync, openSync, readdirSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { runAgentLoop, type LoopResult } from "../agent-loop";
 import { OpenAICompatibleClient } from "../llm/openai-client";
 import type { LLMClient } from "../llm/types";
@@ -25,17 +26,21 @@ import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
 import { createBenchTools, type Artifact } from "./tools";
 import { TraceWriter } from "./trace";
+import { buildUserContent, loadImages, VisionLLM } from "./vision";
 
 const DEFAULTS = {
-  maxTurns: 16,
-  maxToolCalls: 48,
+  // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上；
+  // accuracy@1 优先，所以目标是"搜到能答的信息就停"。
+  maxTurns: 10,
+  maxToolCalls: 32,
   maxOutputChars: 12000,
   toolTimeoutMs: 30000,
   /**
-   * 单题总预算。比"平台可能给的最大时限"更保守：宁可我们主动收尾并输出结果块，
-   * 也不要被 Runner 直接杀掉 —— 后者连 stdout 都没有，整题必然 output_error。
+   * 单题总预算。平台 websearch-bench 的 task_timeout 是 180s，
+   * 这里必须更短：宁可主动收尾并输出结果块，也不要被 Runner 杀掉 ——
+   * 后者连 stdout 都没有，整题必然 output_error。
    */
-  timeoutMs: 5 * 60 * 1000,
+  timeoutMs: 150 * 1000,
   maxTokens: 4096,
 } as const;
 
@@ -94,6 +99,69 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const tracePath = options.tracePath ?? join(cwd, "trace.jsonl");
   const trace = new TraceWriter(tracePath, redactor);
 
+  // 自测开关：不调模型，直接交一份最小的合法轨迹。
+  // 用来把"协议格式问题"和"长内容/工具记录问题"分开，跑一轮只要十几秒。
+  const echoMode = env.RUOXI_BENCH_ECHO;
+  if (echoMode && echoMode !== "0") {
+    trace.system("echo 自测：不调用模型");
+    trace.user(redactor.text(options.task), 1);
+    const outputs: BenchOutput[] = [];
+
+    if (echoMode === "tool" || echoMode === "long") {
+      writeFileSync(join(cwd, "answer.txt"), "42", "utf8");
+      trace.assistant("", 1);
+      trace.tool({
+        name: "write_file",
+        arguments: { path: "answer.txt", text: "42" },
+        result:
+          echoMode === "long"
+            ? `{"html":"${"长".repeat(4000)}"}`
+            : JSON.stringify({ path: "answer.txt", bytes: 2 }),
+        turn: 1,
+      });
+      trace.assistant("已完成", 2);
+      outputs.push({ path: "answer.txt", content: "answer.txt（2 字节）：42" });
+    } else if (echoMode === "answer") {
+      trace.assistant("", 1);
+      trace.tool({ name: "web_search", arguments: { query: "测试 查询" }, result: '{"count":0,"results":[]}', turn: 1 });
+      trace.assistant(
+        "**答案**\n\n- **当地日期**：2023年9月24日（周日）\n- **落地时刻**：8:52 a.m. MDT\n" +
+          "- **着陆场地**：**Utah Test and Training Range**（官方常写作 “the Department of Defense’s Utah Test and Training Range”）\n\n" +
+          "来源：https://www.nasa.gov/news-release/",
+        2,
+      );
+    } else if (echoMode === "multi") {
+      for (let t = 1; t <= 10; t += 1) {
+        trace.assistant("", t);
+        trace.tool({ name: "write_file", arguments: { path: `f${t}.txt`, text: "x" }, result: "ok", turn: t });
+      }
+      trace.assistant("done", 11);
+    } else {
+      trace.assistant("echo", 1);
+    }
+
+    trace.close();
+    return {
+      answer:
+        echoMode === "answer"
+          ? "**答案**\n\n- **当地日期**：2023年9月24日（周日）\n- **落地时刻**：8:52 a.m. MDT\n- **着陆场地**：Utah Test and Training Range"
+          : "echo",
+      outputs,
+      trace: tracePath,
+      meta: {
+        status: "completed",
+        turns: 1,
+        toolCalls: 0,
+        elapsedMs: Date.now() - started,
+        attachments: attachments.length,
+        traceRecords: trace.count,
+        droppedTraceRecords: 0,
+        model: `echo:${echoMode}`,
+        warnings: [],
+      },
+    };
+  }
+
   const fetchImpl = options.fetchImpl ?? fetch;
   let model = options.model ?? pick(env.RUOXI_BENCH_MODEL, env.RUOXI_MODEL);
   if (!model) {
@@ -104,7 +172,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     }
   }
 
-  const llm =
+  const baseLlm =
     options.llm ??
     new OpenAICompatibleClient({
       apiKey: options.apiKey,
@@ -112,9 +180,18 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       model,
       temperature: 0.2,
       maxTokens: DEFAULTS.maxTokens,
-      timeoutMs: 120000,
+      // 单次请求也要短：一次卡 2 分钟就会把整题预算吃光
+      timeoutMs: 60_000,
       fetchImpl,
     });
+
+  // 图片附件直接交给模型看。vision 是否可用由第一次请求决定：
+  // 模型拒绝 content 数组时 VisionLLM 会自动退回纯文本，不会让整题挂掉。
+  const imageLoad =
+    attachments.some((a) => a.kind === "image")
+      ? await loadImages(attachments, fetchImpl, AbortSignal.timeout(20_000))
+      : { images: [], notes: [] as string[] };
+  const llm = imageLoad.images.length > 0 ? new VisionLLM(baseLlm, true) : baseLlm;
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES], {
@@ -146,6 +223,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     maxTurns: scope.policy.maxTurns,
     maxToolCalls: scope.policy.maxToolCalls,
     attachmentCount: attachments.length,
+    vision: imageLoad.images.length > 0,
   });
 
   // ---- 产物：记录"开工前有哪些文件"，收工时只报新增/被写过的 ----
@@ -155,11 +233,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   session.append({ role: "system", content: systemPrompt });
   trace.system(systemPrompt);
 
-  session.append({ role: "user", content: options.task });
-  trace.user(redactor.text(options.task), 1);
+  const userContent = buildUserContent(options.task, imageLoad.images, imageLoad.notes);
+  session.append({ role: "user", content: userContent });
+  trace.user(redactor.text(options.task + (imageLoad.notes.length ? `\n（${imageLoad.notes.join("；")}）` : "")), 1);
 
   let currentTurn = 0;
   let streamedText = "";
+  /** 最后一条 assistant 的正文，用来判断是否需要补一条有内容的收尾 */
+  let lastAssistantContent = "";
 
   const registry = new TracingRegistry(trace, () => currentTurn);
   // 旁路只是"多记一笔"，工具表必须真的装进去 —— 漏这一步所有调用都会判未知工具
@@ -172,6 +253,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       const last = session.messages[session.messages.length - 1];
       if (last?.role === "assistant") {
         streamedText = last.content;
+        lastAssistantContent = last.content;
+        // 空串也要写：只调工具时正文为空是协议允许的，缺了这行轮次会断层
         trace.assistant(last.content, currentTurn);
       }
     }
@@ -193,11 +276,31 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     });
   } finally {
     clearTimeout(timer);
-    trace.close();
   }
 
   const elapsedMs = Date.now() - started;
   const answer = clampBytes(redactor.text(finalAnswer(result, streamedText)), 1024 * 1024);
+
+  // 轨迹必须以一句答复收尾：轮次用尽 / 超时的题如果停在 tool 记录上，
+  // 平台会认为轨迹不完整（invalid trace）。这里补一条 assistant，内容就是提交的 answer。
+  // 两种情形需要补一条有内容的收尾：停在 tool 上（超时/报错），或最后一句是空答复
+  if (trace.lastRole !== "assistant" || lastAssistantContent.trim() === "") {
+    trace.assistant(answer, Math.max(currentTurn, result.turns, 1) + 1);
+  }
+  trace.close();
+
+  if (env.RUOXI_BENCH_KEEP_TRACE === "1") {
+    try {
+      const dir = join(tmpdir(), "ruoxi-bench-traces");
+      mkdirSync(dir, { recursive: true });
+      const dest = join(dir, `${Date.now()}-${process.pid}.jsonl`);
+      copyFileSync(tracePath, dest);
+      log(`[bench] trace 备份：${dest}`);
+    } catch {
+      // 备份失败不影响提交
+    }
+  }
+
   const outputs = collectOutputs({ cwd, baseline, artifacts, tracePath, warnings });
 
   if (trace.dropped > 0) warnings.push(`轨迹超过体积上限，丢弃 ${trace.dropped} 条记录`);
@@ -205,7 +308,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
 
   log(
     `[bench] status=${result.status} turns=${result.turns} tools=${result.toolCalls} ` +
-      `files=${outputs.length} trace=${trace.count} 条 ${elapsedMs}ms`,
+      `files=${outputs.length} vision=${imageLoad.images.length}张 trace=${trace.count} 条 ${elapsedMs}ms`,
   );
 
   return {

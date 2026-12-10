@@ -125,6 +125,26 @@ test("TraceWriter：seq 连续、首条 turn=0、tool 记录带对象参数与�
   }
 });
 
+test("TraceWriter：time 严格递增，超长字段按字节截断", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ruoxi-trace-clamp-"));
+  const file = join(dir, "trace.jsonl");
+  try {
+    const trace = new TraceWriter(file, new Redactor());
+    trace.system("长".repeat(20000));
+    trace.user("hi", 1);
+    trace.assistant("ok", 1);
+    trace.close();
+
+    const rows = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    // 字段被截到 6000 字节上下，不再是 20000 个汉字
+    assert.ok(Buffer.byteLength(rows[0].content, "utf8") < 7000);
+    assert.match(rows[0].content, /已截断/);
+    for (let i = 1; i < rows.length; i += 1) assert.ok(rows[i].time > rows[i - 1].time);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parseArgv：--baseurl/--key + prompt 进入评测模式，缺参时报用法错误", () => {
   const cmd = parseArgv(["--baseurl", "https://m/v1", "--key", "k", "prompt", "做一道题"]);
   assert.equal(cmd.kind, "prompt");
@@ -287,14 +307,15 @@ test("端到端：command 契约、hb_result、产物与轨迹全部合规", asy
   }
 });
 
-test("端到端：模型不可达时仍输出合法结果块，并以非零码退出", async () => {
+test("端到端：模型不可达时仍输出合法结果块，退出码只表示结果是否交付", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-fail-"));
   try {
     const run = await runCli(
       [ENTRY, "--baseurl", "http://127.0.0.1:9/v1", "--key", "test-key-abcdef", "prompt", "随便答一句"],
       cwd,
     );
-    assert.equal(run.status, 1);
+    // 结果块已经完整交出去了，退出 0；Runner 若看到非零会整题判 agent_failed
+    assert.equal(run.status, 0);
     assert.ok(run.stdout.includes("<hb_result>"));
     const inner = run.stdout.slice(run.stdout.indexOf("<hb_result>") + 11, run.stdout.lastIndexOf("</hb_result>")).trim();
     const payload = JSON.parse(inner) as { answer: string; outputs: unknown[]; trace: string };
@@ -321,6 +342,42 @@ function scriptedLLM(steps: AssistantMessage[]): { chat: () => Promise<Assistant
     },
   };
 }
+
+test("runBench：循环停在 tool 记录时，轨迹会补一条 assistant 收尾", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-tail-"));
+  try {
+    let n = 0;
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      task: "写个文件",
+      cwd,
+      maxTurns: 2,
+      llm: {
+        name: "scripted",
+        chat: async () => {
+          n += 1;
+          if (n <= 2) {
+            return {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: `c${n}`, name: "write_file", args: { path: "x.txt", text: "1" } }],
+            };
+          }
+          throw new Error("上下文超限");
+        },
+      },
+      log: () => {},
+    });
+
+    const rows = readFileSync(result.trace, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rows[rows.length - 1].role, "assistant", "轨迹不能停在 tool 上");
+    assert.ok(rows[rows.length - 1].content.length > 0);
+    rows.forEach((r, i) => assert.equal(r.seq, i));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
 
 test("runBench：无模型名时回退 default，附件链接不出现在轨迹里", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-run-"));

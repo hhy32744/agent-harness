@@ -31,9 +31,17 @@ export interface SystemMessage {
   content: string;
 }
 
+/**
+ * 多模态内容块。只在"题目附件是图片、且要直接交给模型看"时使用；
+ * 普通对话仍是一个字符串，序列化后与以前完全一致。
+ */
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
+
 export interface UserMessage {
   role: "user";
-  content: string;
+  content: string | ContentPart[];
 }
 
 export interface AssistantMessage {

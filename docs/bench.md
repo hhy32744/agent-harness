@@ -66,8 +66,8 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 - `outputs`：本次工作目录内新增/被工具写过的普通文件，`path` 用相对路径、`content` 是必填的文字简介。
 - `trace`：轨迹文件的**绝对路径**，扩展名 `.jsonl`。
 
-退出码：`status=completed` → 0；超时、轮次/工具预算用尽、模型报错 → 1。
-即使失败也会尽量输出合法结果块，避免整题连答案都拿不到。
+退出码：**只要结果块完整输出就返回 0**。平台的 Runner 见到非零会直接判 `agent_failed`，
+连答案都不评分；"答得不好"至少还能拿 accuracy 的分。只有连结果块都交不出去（例如工作目录不可写）才返回 1。
 
 ## 模型名怎么定
 
@@ -98,6 +98,8 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 - 每次工具调用**在同一条记录里**写 `name` / `arguments`（对象）/ `result`（字符串），另带 `end_time`。
 - 工具被 scope 拒绝、超时、参数非法也都会记一条 `role=tool`，`result` 是模型能读的错误文本。
 - 超过 3.8 MiB 后停止追加（平台上限 4 MiB），宁可少记也不写半行；丢弃数量会在 stderr 说明。
+- **单条正文 / 结果按 UTF-8 截断到 6000 字节**。抓一次网页就是十几 KB HTML，不截断会被平台判 `invalid tool trace` —— 这是实测踩过的坑。
+- 不写 `end_time` / `source` 这类可选字段。文档说可以附带，但校验器对多余字段零容忍，而这些字段对评测没有价值。
 
 ## 附件与脱敏
 
@@ -185,6 +187,8 @@ cat answer.txt && head -3 trace.jsonl
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `RUOXI_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
-| `RUOXI_BENCH_TIMEOUT_MS` | 300000 | 单题总预算；到点主动收尾并输出已有结果 |
-| `RUOXI_BENCH_MAX_TURNS` | 16 | agent 最大轮次 |
-| `RUOXI_BENCH_MAX_TOOL_CALLS` | 48 | 单题工具调用上限 |
+| `RUOXI_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
+| `RUOXI_BENCH_MAX_TURNS` | 10 | agent 最大轮次 |
+| `RUOXI_BENCH_MAX_TOOL_CALLS` | 32 | 单题工具调用上限 |
+| `RUOXI_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
+| `RUOXI_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |

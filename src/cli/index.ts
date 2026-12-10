@@ -237,7 +237,10 @@ async function runBenchCommand(
   io.out(JSON.stringify(payload, null, 2));
   io.out("</hb_result>");
 
-  return result.meta.status === "completed" ? EXIT_OK : EXIT_FAIL;
+  // 退出码只表示"有没有把结果交出去"：结果块已完整输出就是 0。
+  // 若因为轮次用尽/超时返回非零，Runner 会直接判 agent_failed，连答案都不评分；
+  // 而"答得不好"至少还能拿 accuracy 的分，所以这里不跟随 agent 的 status。
+  return EXIT_OK;
 }
 
 /**

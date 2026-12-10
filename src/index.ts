@@ -84,3 +84,4 @@ export type {
   UserMessage,
 } from "./types";
 export { describeError, newToolCallId } from "./types";
+export type { ContentPart } from "./types";

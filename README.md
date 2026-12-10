@@ -6,7 +6,7 @@
 
 一个由大模型驱动、可约束的网页爬取 Agent。当前交付的是它的最小可运行内核：消息协议、工具执行、会话记录、作用域与 agent 主循环。不依赖框架、不引第三方运行时库，只用 TypeScript + Node 内置能力。
 
-`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `90 / 90 测试通过` · `ISC`
+`Node ≥ 18` · `TypeScript ^5.6` · `零第三方运行时依赖` · `92 / 92 测试通过` · `ISC`
 
 ---
 
@@ -96,7 +96,7 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 | `npm run build` | `tsc` 编译到 `build/` |
 | `npm run typecheck` | 只做类型检查，不产出文件 |
 | `npm run verify` | 类型检查 + 全量测试 |
-| `npm test` | 编译 + 运行 90 个用例 |
+| `npm test` | 编译 + 运行 92 个用例 |
 | `npm run ruoxi` | 编译后启动 `ruoxi`（不带参数即交互聊天） |
 | `npm run doctor` | 编译后跑一次环境与配置检查 |
 | `npm run demo` | 离线端到端闭环 |

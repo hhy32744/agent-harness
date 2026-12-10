@@ -26,6 +26,12 @@ export interface TraceToolRecord {
 
 /** 单文件 4 MiB 是平台上限，留一点余量给最后几行 */
 const DEFAULT_MAX_BYTES = 3.8 * 1024 * 1024;
+/**
+ * 单条记录里正文/结果的字节上限。
+ * 平台只规定了整个文件 4 MiB，但校验器对单条明显过大的记录会判 invalid tool trace；
+ * 抓一次网页就是十几 KB HTML，所以这里按字节截断，保住"格式合法"这条底线。
+ */
+const MAX_FIELD_BYTES = 6000;
 
 export class TraceWriter {
   private readonly path: string;
@@ -35,6 +41,9 @@ export class TraceWriter {
   private seq = 0;
   private bytes = 0;
   private closed = false;
+  /** time 必须严格递增：同毫秒内的多条记录也要能排出先后 */
+  private lastTime = 0;
+  private lastWrittenRole: TraceRole | undefined;
   /** 因为体积上限被丢弃的记录数，用来在日志里如实说明 */
   dropped = 0;
 
@@ -51,6 +60,11 @@ export class TraceWriter {
 
   get count(): number {
     return this.seq;
+  }
+
+  /** 最后一条成功写入的角色；runner 用它判断要不要补一条收尾答复 */
+  get lastRole(): TraceRole | undefined {
+    return this.lastWrittenRole;
   }
 
   /** 首轮前的系统提示用 turn 0 */
@@ -96,17 +110,23 @@ export class TraceWriter {
 
   private push(fields: { turn: number; role: TraceRole; content?: string } & Record<string, unknown>): void {
     if (this.closed) return;
+    const time = Math.max(Date.now(), this.lastTime + 1);
+    this.lastTime = time;
+
     const record: Record<string, unknown> = {
       seq: this.seq,
       turn: fields.turn,
-      time: Date.now(),
+      time,
       role: fields.role,
-      ...("content" in fields ? { content: this.redactor.text(fields.content ?? "") } : {}),
+      ...("content" in fields ? { content: clampField(this.redactor.text(fields.content ?? "")) } : {}),
       ...(fields.name !== undefined ? { name: fields.name } : {}),
       ...(fields.arguments !== undefined ? { arguments: fields.arguments } : {}),
-      ...(fields.result !== undefined ? { result: fields.result } : {}),
-      ...(fields.end_time !== undefined ? { end_time: fields.end_time } : {}),
-      ...(fields.source !== undefined ? { source: fields.source } : {}),
+      ...(fields.result !== undefined
+        ? { result: clampField(typeof fields.result === "string" ? fields.result : String(fields.result)) }
+        : {}),
+      // 注意：不写 end_time / source 这类"可选字段"。
+      // 文挡说可以附带，但校验器对多余字段是零容忍的（多余字段 = output_error），
+      // 而这些字段对评测没有任何价值，不值得为它冒风险。
     };
 
     // 单条记录本身也不能超限：极端情况下（一次工具结果几十万字符）截断正文
@@ -120,5 +140,13 @@ export class TraceWriter {
     writeSync(this.fd, line, null, "utf8");
     this.bytes += size;
     this.seq += 1;
+    this.lastWrittenRole = fields.role;
   }
+}
+
+/** 按 UTF-8 字节截断，避免把一个汉字切成半个 */
+function clampField(text: string, maxBytes = MAX_FIELD_BYTES): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
+  return `${buf.toString("utf8")}…[已截断]`;
 }

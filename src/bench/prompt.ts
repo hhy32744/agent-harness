@@ -14,6 +14,8 @@ export interface BenchPromptOptions {
   maxToolCalls: number;
   /** 附件数量，用于提醒模型别漏看 */
   attachmentCount?: number;
+  /** 图片是否已随本轮消息直接发送给模型 */
+  vision?: boolean;
 }
 
 export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
@@ -40,7 +42,10 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
       ? `- 本题带 ${opts.attachmentCount} 个附件，开始作答前先确认哪些与问题直接相关。`
       : "- 本题没有附件，所有信息要么在题面里，要么需要联网检索。",
     "- 附件链接带签名，只在工具调用里使用一次；不要粘贴到答复、文件名或轨迹里。",
-    "- 图片无法可靠读出像素内容时，不要编造图中细节；基于能确认的信息作答并说明限制。",
+    opts.vision
+      ? "- 本题的图片附件已经随消息直接发送给你，可以直接看图；不要用 fetch_to_file / read_file 去读图片（读二进制只会报错）。"
+      : "- 图片没有随消息发送：先用 fetch_to_file 下载，但你读不出像素内容，不要编造图中细节。",
+    "- 如果你实际看不到图片内容，直接说明，不要假装看过；基于能确认的信息作答。",
     "",
     "## 工作方式",
     "1. 先判断这题要的是「一个答案」还是「答案 + 文件」。要求写文件时，必须真的写进工作目录，不要只在答复里贴内容。",
@@ -51,8 +56,9 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     "",
     "## 最终答复",
     "- 最终答复会被直接当作本题的 answer 提交：直接、完整、可核对，不要写“我将要……”“让我先……”这类过程话。",
+    "- **永远不要返回空答复**：即使没查到确切信息，也要给出目前最可能的结果，并注明不确定的地方。",
     "- 不要出现工具名、绝对路径、凭据或带签名的链接。",
     "- 有产物文件时，用一句话说明文件路径和里面有什么。",
-    "- 不要输出 <hb_result> 或任何 JSON 包装，外层程序负责提交格式。",
+    "- 不要输出任何结果标记或 JSON 包装，外层程序负责提交格式。",
   ].join("\n");
 }
