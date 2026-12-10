@@ -6,14 +6,14 @@
   "main": "build/src/index.js",
   "types": "build/src/index.d.ts",
   "bin": {
-    "dsh": "build/src/cli/entry.js"
+    "ruoxi": "build/src/cli/entry.js"
   },
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "verify": "npm run typecheck && npm test",
     "test": "tsc && node --test build/tests/core.test.js build/tests/cli.test.js build/tests/features.test.js",
-    "dsh": "tsc && node build/src/cli/entry.js",
+    "ruoxi": "tsc && node build/src/cli/entry.js",
     "doctor": "tsc && node build/src/cli/entry.js doctor",
     "demo": "tsc && node build/examples/cli.js",
     "demo:fetch": "tsc && node build/examples/fetch-basics.js",

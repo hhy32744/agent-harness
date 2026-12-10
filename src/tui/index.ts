@@ -50,7 +50,7 @@ export interface TuiOptions {
   /** 搜索端点说明，用于状态展示 */
   searchEndpoint?: string;
   color?: boolean;
-  /** 会话落盘目录；不传则 ~/.dsh/sessions */
+  /** 会话落盘目录；不传则 ~/.ruoxi/sessions */
   sessionDir?: string;
   onEvent?: (event: SessionEvent) => void;
 }
@@ -118,7 +118,7 @@ async function persistSession(path: string, session: Session): Promise<void> {
 export async function runTui(opts: TuiOptions): Promise<TuiOutcome> {
   const { io, llm, scope, presetManager } = opts;
   const p = palette(opts.color !== false && Boolean(process.stdout.isTTY));
-  const dir = opts.sessionDir ?? join(homedir(), ".dsh", "sessions");
+  const dir = opts.sessionDir ?? join(homedir(), ".ruoxi", "sessions");
   const registry = new ToolRegistry().register(...opts.tools);
   const specs = registry.specs();
   const active = presetManager.active;
@@ -147,7 +147,7 @@ export async function runTui(opts: TuiOptions): Promise<TuiOutcome> {
 
   // 会话启动事件（记录一次，不单独显示）
   session.record("session.start", {
-    agent: opts.name ?? "dsh",
+    agent: opts.name ?? "ruoxi",
     llm: llm.name,
     preset: active.id,
     tools: specs.map((t) => t.name),
@@ -180,7 +180,7 @@ export async function runTui(opts: TuiOptions): Promise<TuiOutcome> {
       }
       if (action === "reset") {
         session = newSession();
-        session.record("session.start", { agent: opts.name ?? "dsh", preset: presetManager.active?.id });
+        session.record("session.start", { agent: opts.name ?? "ruoxi", preset: presetManager.active?.id });
         state = newRenderState();
         sessionPath = undefined;
         io.print(p.gray("已清空上下文，开始新会话。"));

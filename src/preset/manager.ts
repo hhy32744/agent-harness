@@ -28,9 +28,9 @@ export interface ResolveOptions {
   id?: string;
 }
 
-/** 默认预设文件路径：$DSH_HOME/presets.json，未设 DSH_HOME 则 ~/.dsh/presets.json */
+/** 默认预设文件路径：$RUOXI_HOME/presets.json，未设 RUOXI_HOME 则 ~/.ruoxi/presets.json */
 export function defaultPresetFile(env: NodeJS.ProcessEnv = process.env): string {
-  const home = env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+  const home = env.RUOXI_HOME?.trim() || join(homedir(), ".ruoxi");
   return join(home, "presets.json");
 }
 

@@ -50,7 +50,7 @@ const DEFAULTS = {
   maxOutputChars: 6000,
   toolTimeoutMs: 15000,
   role: "网页检索与信息抽取助手",
-  remoteBin: "dsh",
+  remoteBin: "ruoxi",
 } as const;
 
 /**
@@ -62,7 +62,7 @@ const DEFAULTS = {
  *   - qwen3.6-flash：上一版默认，同样能正确 tool_calls，收敛快
  *   - qwen3.7-flash：连搜 8 轮不收敛，会磨蹭到超时，弃用
  * 故「只设 DASHSCOPE_API_KEY」时默认用 DeepSeek V4.1 flash。
- * 其它模型（qwen-plus / qwen4-max 等）可用 DSH_MODEL 或 --model 随时切回。
+ * 其它模型（qwen-plus / qwen4-max 等）可用 RUOXI_MODEL 或 --model 随时切回。
  */
 const DASHSCOPE_DEFAULTS = {
   baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -70,18 +70,18 @@ const DASHSCOPE_DEFAULTS = {
 } as const;
 
 export function resolveConfig(options: RunOptions, env: NodeJS.ProcessEnv = process.env): CliConfig {
-  const apiKey = pick(env.DSH_API_KEY, env.DEEPSEEK_API_KEY, env.DASHSCOPE_API_KEY);
+  const apiKey = pick(env.RUOXI_API_KEY, env.DEEPSEEK_API_KEY, env.DASHSCOPE_API_KEY);
 
   // 只有当密钥确实来自 DashScope（没有更高优先级的 key）时，才切换默认端点与模型。
-  // 显式指定的 DSH_* / DEEPSEEK_* 以及命令行参数仍然优先，下面照常覆盖。
-  const fromDashscope = apiKey !== undefined && pick(env.DSH_API_KEY, env.DEEPSEEK_API_KEY) === undefined;
+  // 显式指定的 RUOXI_* / DEEPSEEK_* 以及命令行参数仍然优先，下面照常覆盖。
+  const fromDashscope = apiKey !== undefined && pick(env.RUOXI_API_KEY, env.DEEPSEEK_API_KEY) === undefined;
   const defaultBaseUrl = fromDashscope ? DASHSCOPE_DEFAULTS.baseUrl : DEFAULTS.baseUrl;
   const defaultModel = fromDashscope ? DASHSCOPE_DEFAULTS.model : DEFAULTS.model;
 
-  // 预设解析：显式 --preset > DSH_PRESET > 文件里激活的预设。
+  // 预设解析：显式 --preset > RUOXI_PRESET > 文件里激活的预设。
   // 预设只提供"默认值"，命令行显式参数（--tools/--role/--max-turns…）始终优先。
   const manager = PresetManager.loadSync(defaultPresetFile(env));
-  const presetId = options.preset ?? pick(env.DSH_PRESET);
+  const presetId = options.preset ?? pick(env.RUOXI_PRESET);
   const resolved = presetId ? manager.resolve({ id: presetId, universe: DEFAULT_TOOL_NAMES }) : manager.resolve({ universe: DEFAULT_TOOL_NAMES });
   const presetTools = resolved?.toolNames;
   const tools = (options.tools && options.tools.length > 0 ? options.tools : presetTools ?? [...DEFAULT_TOOL_NAMES]).map((t) => t.trim());
@@ -89,8 +89,8 @@ export function resolveConfig(options: RunOptions, env: NodeJS.ProcessEnv = proc
   const scopeFromPreset = resolved?.scope ?? {};
   return {
     apiKey,
-    baseUrl: options.baseUrl ?? pick(env.DSH_BASE_URL, env.DEEPSEEK_BASE_URL) ?? defaultBaseUrl,
-    model: options.model ?? pick(env.DSH_MODEL, env.DEEPSEEK_MODEL) ?? defaultModel,
+    baseUrl: options.baseUrl ?? pick(env.RUOXI_BASE_URL, env.DEEPSEEK_BASE_URL) ?? defaultBaseUrl,
+    model: options.model ?? pick(env.RUOXI_MODEL, env.DEEPSEEK_MODEL) ?? defaultModel,
     maxTurns: options.maxTurns ?? scopeFromPreset.maxTurns ?? DEFAULTS.maxTurns,
     maxToolCalls: options.maxToolCalls ?? scopeFromPreset.maxToolCalls ?? DEFAULTS.maxToolCalls,
     maxOutputChars: scopeFromPreset.maxOutputChars ?? DEFAULTS.maxOutputChars,
@@ -98,9 +98,9 @@ export function resolveConfig(options: RunOptions, env: NodeJS.ProcessEnv = proc
     hosts: options.hosts,
     tools,
     role: options.role ?? resolved?.role ?? DEFAULTS.role,
-    searchEndpoint: resolved?.searchEndpoint ?? pick(env.DSH_SEARCH_ENDPOINT),
-    searchProvider: normalizeProvider(pick(env.DSH_SEARCH_PROVIDER)),
-    remoteBin: pick(env.DSH_REMOTE_BIN) ?? DEFAULTS.remoteBin,
+    searchEndpoint: resolved?.searchEndpoint ?? pick(env.RUOXI_SEARCH_ENDPOINT),
+    searchProvider: normalizeProvider(pick(env.RUOXI_SEARCH_PROVIDER)),
+    remoteBin: pick(env.RUOXI_REMOTE_BIN) ?? DEFAULTS.remoteBin,
     preset: resolved ? { id: resolved.id, name: resolved.name, role: resolved.role, extraRules: resolved.extraRules } : undefined,
   };
 }
@@ -150,7 +150,7 @@ export function createLLM(config: CliConfig): LLMClient {
 
 export class MissingApiKeyError extends Error {
   constructor() {
-    super("缺少模型密钥：请设置 DSH_API_KEY 或 DEEPSEEK_API_KEY");
+    super("缺少模型密钥：请设置 RUOXI_API_KEY 或 DEEPSEEK_API_KEY");
     this.name = "MissingApiKeyError";
   }
 }

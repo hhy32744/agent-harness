@@ -2,7 +2,7 @@
  * Preset（智能体预设）：把"人设 + 工具策略 + 运行边界 + 元信息"打成一个可复用、
  * 可开关、可导入导出的配置包。
  *
- * 设计参照 DSH（DeepSeek Harness）的 preset 机制，但这里只保留内核真正用得到、
+ * 设计参照 DeepSeek Harness 的 preset 机制，但这里只保留内核真正用得到、
  * 且能离线测试的部分：
  *   1) 一个预设 = persona（role）+ 工具策略（whitelist / exclude）+ scope 覆盖 + 元信息；
  *   2) 三层生效：可见性（给模型的工具清单）、调用守卫（Scope.allowedTools）、
@@ -38,7 +38,7 @@ export interface Preset {
   tools: ToolPolicy;
   /** 对该预设生效的 scope 覆盖，未出现的键沿用运行配置 */
   scope: Partial<ScopePolicy>;
-  /** 覆盖搜索端点；不填则用 DSH_SEARCH_ENDPOINT / 默认必应 */
+  /** 覆盖搜索端点；不填则用 RUOXI_SEARCH_ENDPOINT / 默认必应 */
   searchEndpoint?: string;
   /** 追加到系统提示词的业务规则 */
   extraRules: string[];
@@ -86,7 +86,7 @@ export function makeId(name: string): string {
 
 export function normalizePolicy(policy: ToolPolicy): ToolPolicy {
   const names = [...new Set(policy.names.map((n) => n.trim()).filter(Boolean))];
-  // 与 DSH 一致：选了白名单却一个都不勾，归一为全量，避免"启用了却什么都做不了"
+  // 与 DeepSeek Harness 一致：选了白名单却一个都不勾，归一为全量，避免"启用了却什么都做不了"
   if (policy.mode === "whitelist" && names.length === 0) return { mode: "all", names: [] };
   return { mode: policy.mode, names };
 }

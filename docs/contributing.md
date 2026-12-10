@@ -5,7 +5,7 @@
 | 内容 | 放在哪 | 说明 |
 | --- | --- | --- |
 | 内核 | `src/` | 唯一公共 API 来源，不依赖 `src/cli/`、`examples/` 和 `tests/` |
-| 命令行 | `src/cli/` | `dsh` 子命令；只做参数/配置/渲染/分派，业务逻辑进内核 |
+| 命令行 | `src/cli/` | `ruoxi` 子命令；只做参数/配置/渲染/分派，业务逻辑进内核 |
 | 可运行示例 | `examples/` | 演示怎么组装，或做离线自检，不写业务逻辑 |
 | 测试 | `tests/` | 只从 `../src` import，不碰内核内部文件 |
 | 环境脚本 | `scripts/` | 装环境、自检一类的辅助脚本 |
@@ -26,15 +26,15 @@
 
 | 变量 | 用途 | 是否必需 |
 | --- | --- | --- |
-| `DEEPSEEK_API_KEY` / `DSH_API_KEY` / `DASHSCOPE_API_KEY` | 真实模型调用 | `npm run demo:live`、`dsh`、`dsh prompt` 需要；阿里云 key 单独使用时自动配好端点与模型 |
-| `DEEPSEEK_MODEL` / `DSH_MODEL` | 覆盖默认模型 `deepseek-chat`（阿里云 key 单独用则为 DeepSeek 系列 `deepseek-v4.1-flash-1017`） | 可选 |
-| `DEEPSEEK_BASE_URL` / `DSH_BASE_URL` | 覆盖 OpenAI 兼容端点 | 可选 |
-| `DSH_SEARCH_PROVIDER` | `web_search` 后端：`auto`/`so`/`bing`/`baidu`/`duckduckgo`/`tavily` | 可选，默认 `auto` |
-| `DSH_SEARCH_ENDPOINT` | 自定义 HTML 搜索页地址（SearXNG 等） | 可选，设了就不再走内置引擎链 |
-| `DSH_REMOTE_BIN` | `dsh remote` 在远端执行的命令名 | 可选，默认 `dsh` |
-| `DSH_ENV_FILE` | 指定启动时要载入的 `.env` 路径 | 可选，默认自动找项目根 `.env` / `.env.local` |
+| `DEEPSEEK_API_KEY` / `RUOXI_API_KEY` / `DASHSCOPE_API_KEY` | 真实模型调用 | `npm run demo:live`、`ruoxi`、`ruoxi prompt` 需要；阿里云 key 单独使用时自动配好端点与模型 |
+| `DEEPSEEK_MODEL` / `RUOXI_MODEL` | 覆盖默认模型 `deepseek-chat`（阿里云 key 单独用则为 DeepSeek 系列 `deepseek-v4.1-flash-1017`） | 可选 |
+| `DEEPSEEK_BASE_URL` / `RUOXI_BASE_URL` | 覆盖 OpenAI 兼容端点 | 可选 |
+| `RUOXI_SEARCH_PROVIDER` | `web_search` 后端：`auto`/`so`/`bing`/`baidu`/`duckduckgo`/`tavily` | 可选，默认 `auto` |
+| `RUOXI_SEARCH_ENDPOINT` | 自定义 HTML 搜索页地址（SearXNG 等） | 可选，设了就不再走内置引擎链 |
+| `RUOXI_REMOTE_BIN` | `ruoxi remote` 在远端执行的命令名 | 可选，默认 `ruoxi` |
+| `RUOXI_ENV_FILE` | 指定启动时要载入的 `.env` 路径 | 可选，默认自动找项目根 `.env` / `.env.local` |
 
-本地开发建议把 key 写进项目根 `.env`（已被 `.gitignore` 忽略），这样 `npm run dsh` 不必每次 `export`；`.env` 只填 `KEY=VALUE` 单行，**不覆盖已存在的环境变量**，所以 CI 与临时 `export` 始终优先。
+本地开发建议把 key 写进项目根 `.env`（已被 `.gitignore` 忽略），这样 `npm run ruoxi` 不必每次 `export`；`.env` 只填 `KEY=VALUE` 单行，**不覆盖已存在的环境变量**，所以 CI 与临时 `export` 始终优先。
 
 `npm run demo`、`npm run demo:fetch` 与 `npm test` 都是离线的，**不需要任何 key，也不发外网请求**。
 
@@ -68,11 +68,11 @@ npm run verify      # 类型检查 + 测试
 
 ## 回归防线
 
-[CI](.github/workflows/ci.yml) 在 Ubuntu / Windows / macOS × Node 18 / 20 / 22 上跑 `npm ci → typecheck → test → demo → demo:fetch → dsh doctor`（doctor 允许 warn，只把 fail 当红）。改内核或示例时留意这几个已经踩过的坑：
+[CI](.github/workflows/ci.yml) 在 Ubuntu / Windows / macOS × Node 18 / 20 / 22 上跑 `npm ci → typecheck → test → demo → demo:fetch → ruoxi doctor`（doctor 允许 warn，只把 fail 当红）。改内核或示例时留意这几个已经踩过的坑：
 
 - **本地站点的生命周期**：`startMockSite()` 之后必须用 `try/finally` 关掉，且 `close()` 要先 `closeAllConnections()`，否则异常路径或 keep-alive 连接会让进程挂住不退出（曾导致 `demo:live` 缺 key 时卡死）。
 - **环境变量提前校验**：`demo:live` 的 `DEEPSEEK_API_KEY` 要在启动站点之前检查。
 - **路径用 `node:path` 拼**：不要手动写 `${cwd}/out/...`，Windows 上容易得到混合分隔符。
 - **shell 脚本保持 LF**：`.gitattributes` 已固定 `*.sh text eol=lf`。
 - **测试不要依赖外网**：真实模型适配器用 `fetchImpl` 注入，脚本模型用 `ScriptedLLM`，`doctor` 与 `web_search` 的用例全部注入假 `fetch`。
-- **CLI 不重复读 `process.env`**：默认值与优先级只在 `src/cli/config.ts` 一处，否则 `dsh doctor` 报告的和实际跑起来的会不一致。
+- **CLI 不重复读 `process.env`**：默认值与优先级只在 `src/cli/config.ts` 一处，否则 `ruoxi doctor` 报告的和实际跑起来的会不一致。

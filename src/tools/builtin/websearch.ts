@@ -53,7 +53,7 @@ export interface WebSearchOptions {
   endpoint?: string;
   /** 指定后端；"auto"（默认）按 query 语种自动选并逐级回退 */
   provider?: SearchProvider | "auto";
-  /** Tavily API key；不传则取 DSH_TAVILY_KEY */
+  /** Tavily API key；不传则取 RUOXI_TAVILY_KEY */
   apiKey?: string;
   /** 便于测试注入；默认用全局 fetch */
   fetchImpl?: typeof fetch;
@@ -520,10 +520,10 @@ export function clearSearchCache(): void {
 }
 
 export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinition {
-  const endpoint = options.endpoint ?? process.env.DSH_SEARCH_ENDPOINT;
+  const endpoint = options.endpoint ?? process.env.RUOXI_SEARCH_ENDPOINT;
   const provider =
-    options.provider ?? normalizeProvider(process.env.DSH_SEARCH_PROVIDER);
-  const apiKey = options.apiKey ?? process.env.DSH_TAVILY_KEY;
+    options.provider ?? normalizeProvider(process.env.RUOXI_SEARCH_PROVIDER);
+  const apiKey = options.apiKey ?? process.env.RUOXI_TAVILY_KEY;
   const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = options.userAgent ?? BROWSER_UA;
   const minCoverage = options.minCoverage ?? 0.35;
@@ -570,7 +570,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
 
       if (chain.includes("tavily") && !apiKey) {
         return {
-          content: "[search] 已选 tavily 后端但缺少 API key：请设置 DSH_TAVILY_KEY，或改用 auto / so / bing。",
+          content: "[search] 已选 tavily 后端但缺少 API key：请设置 RUOXI_TAVILY_KEY，或改用 auto / so / bing。",
           isError: true,
         };
       }
@@ -580,7 +580,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
 
       for (const name of chain) {
         if (name === "tavily" && !apiKey) {
-          failures.push({ provider: name, reason: "缺少 DSH_TAVILY_KEY" });
+          failures.push({ provider: name, reason: "缺少 RUOXI_TAVILY_KEY" });
           continue;
         }
         const plan = planFor(name, { endpoint, apiKey, userAgent, parse: options.parse });
@@ -675,7 +675,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             note:
               "所有搜索后端都没拿到结果：" +
               failures.map((f) => `${f.provider}=${f.reason}`).join("；") +
-              "。可稍后重试、换个关键词，或用 DSH_SEARCH_PROVIDER 指定其它后端。",
+              "。可稍后重试、换个关键词，或用 RUOXI_SEARCH_PROVIDER 指定其它后端。",
           }),
           isError: true,
         };

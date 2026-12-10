@@ -1,9 +1,9 @@
 /**
- * remote：在另一台机器上跑同一个 dsh，然后把结果带回来。
+ * remote：在另一台机器上跑同一个 ruoxi，然后把结果带回来。
  *
  * 实现刻意选最土的方式 —— 一条 ssh 命令：
  *     ssh <host> '<远端命令>'
- * 不引入常驻服务、不做端口转发。理由：远端只需要装好 dsh 和密钥，
+ * 不引入常驻服务、不做端口转发。理由：远端只需要装好 ruoxi 和密钥，
  * 本机不需要知道远端目录、Python 路径、GPU 编号，运维成本最低。
  *
  * 安全点：任务文本由用户提供，必须整体当**参数**传，不能拼进 shell 后裸奔，
@@ -18,7 +18,7 @@ export interface RemotePlan {
 }
 
 export interface RemoteCommandOptions {
-  /** 远端要执行的命令名，默认 dsh */
+  /** 远端要执行的命令名，默认 ruoxi */
   bin: string;
   hosts?: string[];
   model?: string;

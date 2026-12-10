@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # agent-harness 一键环境脚本：Ubuntu 24.04 / Debian 系
-# 作用：准备 Node.js 22 → 安装依赖 → 类型检查 + 测试 → 跑一遍离线闭环 → 环境自检（dsh doctor）
+# 作用：准备 Node.js 22 → 安装依赖 → 类型检查 + 测试 → 跑一遍离线闭环 → 环境自检（ruoxi doctor）
 # Windows / macOS 无需此脚本，直接在项目根目录执行 npm install && npm test && npm run demo
 set -e
 

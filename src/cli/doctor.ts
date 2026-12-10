@@ -1,5 +1,5 @@
 /**
- * 环境与配置检查：dsh doctor。
+ * 环境与配置检查：ruoxi doctor。
  *
  * 目标不是"报告一切正常"，而是**在真正发请求之前**把常见坑点指出来：
  * 密钥没配、端点不通、密钥无效、out/ 写不了、ssh 主机没配。
@@ -103,7 +103,7 @@ function checkApiKey(apiKey: string | undefined): DoctorCheck {
     return {
       name: "模型密钥",
       status: "warn",
-      detail: "未设置 DSH_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY —— 交互与 prompt 子命令需要它",
+      detail: "未设置 RUOXI_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY —— 交互与 prompt 子命令需要它",
     };
   }
   return { name: "模型密钥", status: "ok", detail: mask(apiKey) };
@@ -127,7 +127,7 @@ function checkDotEnv(hasKey: boolean): DoctorCheck {
       : {
           name: "配置文件",
           status: "warn",
-          detail: "未找到 .env：可在项目根新建 .env 写入 DSH_API_KEY=sk-...（该文件已被 .gitignore 忽略）",
+          detail: "未找到 .env：可在项目根新建 .env 写入 RUOXI_API_KEY=sk-...（该文件已被 .gitignore 忽略）",
         };
   }
   if (info.applied.length > 0) {
@@ -222,7 +222,7 @@ async function checkSearchEndpoint(
       return {
         name: "搜索端点",
         status: resp.ok ? "ok" : "warn",
-        detail: `HTTP ${resp.status}（${target}，provider=${forced ?? "自定义"}）${resp.ok ? "" : "；被拦截时可换 DSH_SEARCH_PROVIDER / DSH_SEARCH_ENDPOINT"}`,
+        detail: `HTTP ${resp.status}（${target}，provider=${forced ?? "自定义"}）${resp.ok ? "" : "；被拦截时可换 RUOXI_SEARCH_PROVIDER / RUOXI_SEARCH_ENDPOINT"}`,
       };
     } catch (err) {
       return {

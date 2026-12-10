@@ -40,13 +40,13 @@ export function palette(color: boolean): Palette {
   return color ? ANSI : PLAIN;
 }
 
-/** 课程示例里的 DSH 字样：用纯 ASCII 画，任何终端字体都能看 */
-export const DSH_BANNER = [
-  "DDDD  SSSSS  H   H",
-  "D   D S      H   H",
-  "D   D SSSSS  HHHHH",
-  "D   D     S  H   H",
-  "DDDD  SSSSS  H   H",
+/** 纯 ASCII 画出 RUOXI 字样：不依赖任何花体字，任何终端字体都能对齐 */
+export const RUOXI_BANNER = [
+  "RRRR   U   U   OOO   X   X  IIIII",
+  "R   R  U   U  O   O   X X     I  ",
+  "RRRR   U   U  O   O    X      I  ",
+  "R R    U   U  O   O   X X     I  ",
+  "R  RR   UUU    OOO   X   X  IIIII",
 ].join("\n");
 
 export interface BannerInfo {
@@ -59,7 +59,7 @@ export interface BannerInfo {
 /** 顶部：ASCII + 标题 + 快捷键提示 */
 export function renderBanner(info: BannerInfo, p: Palette = PLAIN): string {
   const lines = [
-    p.cyan(DSH_BANNER),
+    p.cyan(RUOXI_BANNER),
     "",
     ` ${p.bold(info.agent ?? "agent-harness")}`,
   ];

@@ -43,7 +43,7 @@ export {
   renderHelp,
   newRenderState,
   palette,
-  DSH_BANNER,
+  RUOXI_BANNER,
 } from "./tui/render";
 export type { Palette, RenderState } from "./tui/render";
 

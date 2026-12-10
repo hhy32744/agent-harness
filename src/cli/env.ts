@@ -1,8 +1,8 @@
 /**
- * `.env` 载入器：让 `npm run dsh` 开箱即用，不必每开一个终端先 export 一次密钥。
+ * `.env` 载入器：让 `npm run ruoxi` 开箱即用，不必每开一个终端先 export 一次密钥。
  *
  * 为什么需要它：PowerShell 的 `$env:XXX` 只活一个窗口，cmd 的 set 只活一个进程，
- * 而使用者的真实期待是「打开终端 → npm run dsh → 能聊」。
+ * 而使用者的真实期待是「打开终端 → npm run ruoxi → 能聊」。
  * 把密钥放进项目根的 `.env`（已在 .gitignore 里），由程序自己读，才符合这个期待。
  *
  * 规则刻意保守，避免出现「我明明 export 了却没用」这类难查问题：
@@ -34,7 +34,7 @@ export function getDotEnvInfo(): DotEnvInfo {
 
 /** 候选路径：显式指定优先，其次项目根 .env、.env.local */
 function candidatePaths(cwd: string, root: string, env: NodeJS.ProcessEnv): string[] {
-  const explicit = env.DSH_ENV_FILE?.trim();
+  const explicit = env.RUOXI_ENV_FILE?.trim();
   const list: string[] = [];
   if (explicit) list.push(resolve(cwd, explicit));
   list.push(join(root, ".env"), join(root, ".env.local"));

@@ -31,7 +31,7 @@ import { parseArgv } from "../src/cli/args";
 import { resolveConfig } from "../src/cli/config";
 
 function baseEnv(): NodeJS.ProcessEnv {
-  return { HOME: tmpdir(), DSH_HOME: tmpdir(), PATH: process.env.PATH };
+  return { HOME: tmpdir(), RUOXI_HOME: tmpdir(), PATH: process.env.PATH };
 }
 
 // ===== 预设插件管理 =====
@@ -50,7 +50,7 @@ test("工具策略：all 返回 undefined；whitelist/exclude 正确过滤", () 
   assert.deepEqual(applyToolPolicy({ mode: "exclude", names: ["save_markdown"] }, universe), ["web_search", "web_fetch", "extract_links"]);
 });
 
-test("空白名单归一为全量（与 DSH 行为一致）", () => {
+test("空白名单归一为全量（与 DeepSeek Harness 行为一致）", () => {
   assert.deepEqual(normalizePolicy({ mode: "whitelist", names: [] }), { mode: "all", names: [] });
   assert.deepEqual(normalizePolicy({ mode: "whitelist", names: [" a ", "a", ""] }), { mode: "whitelist", names: ["a"] });
 });
@@ -172,16 +172,16 @@ test("resolveConfig：--preset 覆盖默认工具/角色/预算，命令行显�
   assert.equal(cfg2.role, "自定义");
 });
 
-test("defaultPresetFile 遵循 DSH_HOME", () => {
-  const env = { DSH_HOME: "/tmp/my-dsh" };
-  assert.equal(defaultPresetFile(env), join("/tmp/my-dsh", "presets.json"));
+test("defaultPresetFile 遵循 RUOXI_HOME", () => {
+  const env = { RUOXI_HOME: "/tmp/my-ruoxi" };
+  assert.equal(defaultPresetFile(env), join("/tmp/my-ruoxi", "presets.json"));
 });
 
 // ===== TUI 渲染 =====
 
-test("renderBanner 含 DSH / agent 名 / 快捷键", () => {
+test("renderBanner 含 RUOXI / agent 名 / 快捷键", () => {
   const s = renderBanner({ agent: "agent-harness", llm: "deepseek/deepseek-flash" });
-  assert.match(s, /DDDD/);
+  assert.match(s, /RRRR/);
   assert.match(s, /agent-harness/);
   assert.match(s, /Esc 取消/);
 });
@@ -288,7 +288,7 @@ test("Tavily 后端：缺 key 直接报错，不发起网络请求", async () =>
   };
   const res = await tool.run({ query: "test" }, ctx);
   assert.equal(res.isError, true);
-  assert.match(res.content, /DSH_TAVILY_KEY/);
+  assert.match(res.content, /RUOXI_TAVILY_KEY/);
 });
 
 test("Tavily 后端：用注入 fetch 返回 JSON 并解析；重复查询命中缓存不发第二次请求", async () => {

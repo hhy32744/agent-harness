@@ -1,5 +1,5 @@
 /**
- * 交互式聊天：dsh 不带参数就是它。
+ * 交互式聊天：ruoxi 不带参数就是它。
  *
  * 关键设计：整个对话**复用同一个 Session**。
  * 每次输入只是往消息流里追加一条 user 消息再跑一次 loop，所以
@@ -88,7 +88,7 @@ export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
 
   const startSession = (): void => {
     const event = session.record("session.start", {
-      agent: opts.name ?? "dsh",
+      agent: opts.name ?? "ruoxi",
       llm: llm.name,
       tools: specs.map((t) => t.name),
     });
@@ -101,7 +101,7 @@ export async function runChat(opts: ChatOptions): Promise<ChatOutcome> {
   io.print("");
 
   for (;;) {
-    const line = await io.ask("dsh> ");
+    const line = await io.ask("ruoxi> ");
     if (line === null) return { tasks, reason: "eof" };
 
     const text = line.trim();

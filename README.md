@@ -14,7 +14,7 @@
 
 - [项目目标](#项目目标)
 - [快速开始](#快速开始)
-- [命令行 dsh](#命令行-dsh)
+- [命令行 ruoxi](#命令行-ruoxi)
 - [项目结构](#项目结构)
 - [系统怎么跑](#系统怎么跑)
 - [内核模块](#内核模块)
@@ -42,7 +42,7 @@
 | 你想… | 去这里 / 跑这条 |
 | --- | --- |
 | 先把项目跑起来 | 下面「快速开始」的 3 条命令 |
-| 用命令行聊天 / 跑任务 / 查环境 | [命令行 dsh](#命令行-dsh) |
+| 用命令行聊天 / 跑任务 / 查环境 | [命令行 ruoxi](#命令行-ruoxi) |
 | 搞懂内核为什么这样设计 | [架构与设计说明](docs/architecture.md) |
 | 加工具、换模型、收边界 | [架构说明 · 扩展点](docs/architecture.md#6-扩展点) |
 | 弄明白底层 `fetch` 的行为 | [底层抓取能力说明](docs/fetch-baseline.md) |
@@ -67,16 +67,16 @@ npm run demo      # 离线端到端闭环：脚本模型 + 本地 mock 站点
 密钥只认环境变量，但不必每次开终端都 `export` 一遍——在项目根新建 `.env`，程序启动时会自动读取：
 
 ```bash
-DASHSCOPE_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY / DSH_API_KEY，三者取其一
+DASHSCOPE_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY / RUOXI_API_KEY，三者取其一
 ```
 
-`.env` 已被 `.gitignore` 忽略（`.env`、`.env.*`），不会进仓库。优先级是**环境变量 > `.env` 文件**，所以 CI、临时 `export` 都不会被文件顶掉；`dsh doctor` 的「配置文件」一项会明确写出「从哪个文件读到了哪几个键」，配错了不用猜。
+`.env` 已被 `.gitignore` 忽略（`.env`、`.env.*`），不会进仓库。优先级是**环境变量 > `.env` 文件**，所以 CI、临时 `export` 都不会被文件顶掉；`ruoxi doctor` 的「配置文件」一项会明确写出「从哪个文件读到了哪几个键」，配错了不用猜。
 
 > [!TIP]
 > `npm run demo` **不需要 API key、不发外网请求**，会把 `LLM → 工具 → LLM` 完整跑一遍，还故意请求一次白名单外的站点，用来验证边界确实生效。
 
 > [!NOTE]
-> 每次 push 都会触发 [CI](.github/workflows/ci.yml)：**Ubuntu / Windows / macOS × Node 18 / 20 / 22** 共 9 组，依次跑 `npm ci → typecheck → test → demo → demo:fetch → dsh doctor`。上面的命令与 CI 完全一致，所以「下载下来就能跑」是被自动验证的，不是靠文档承诺。
+> 每次 push 都会触发 [CI](.github/workflows/ci.yml)：**Ubuntu / Windows / macOS × Node 18 / 20 / 22** 共 9 组，依次跑 `npm ci → typecheck → test → demo → demo:fetch → ruoxi doctor`。上面的命令与 CI 完全一致，所以「下载下来就能跑」是被自动验证的，不是靠文档承诺。
 
 想接真实模型：
 
@@ -84,7 +84,7 @@ DASHSCOPE_API_KEY=sk-xxx        # 或 DEEPSEEK_API_KEY / DSH_API_KEY，三者取
 DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 ```
 
-没有 key 也可以用 [Agent2API](https://github.com/Qianxia666/Agent2API) 等反代：把 `DSH_BASE_URL` 指到本地网关（如 `http://127.0.0.1:3065/v1`）即可，`api_key` 随便填。详见 [省钱指南](docs/cli.md#11-省钱指南学生党)。
+没有 key 也可以用 [Agent2API](https://github.com/Qianxia666/Agent2API) 等反代：把 `RUOXI_BASE_URL` 指到本地网关（如 `http://127.0.0.1:3065/v1`）即可，`api_key` 随便填。详见 [省钱指南](docs/cli.md#11-省钱指南学生党)。
 
 <details>
 <summary><b>全部命令</b></summary>
@@ -97,7 +97,7 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 | `npm run typecheck` | 只做类型检查，不产出文件 |
 | `npm run verify` | 类型检查 + 全量测试 |
 | `npm test` | 编译 + 运行 76 个用例 |
-| `npm run dsh` | 编译后启动 `dsh`（不带参数即交互聊天） |
+| `npm run ruoxi` | 编译后启动 `ruoxi`（不带参数即交互聊天） |
 | `npm run doctor` | 编译后跑一次环境与配置检查 |
 | `npm run demo` | 离线端到端闭环 |
 | `npm run demo:live` | 换成真实 DeepSeek 模型，agent 代码不变 |
@@ -123,30 +123,30 @@ DEEPSEEK_API_KEY=sk-xxx npm run demo:live
 
 </details>
 
-## 命令行 dsh
+## 命令行 ruoxi
 
-内核只有 API，`dsh` 是把内核接到人手上的那一层。五条命令各管一件事：
-
-```bash
-dsh                                     # 交互式聊天：多轮，同一会话保留上下文
-dsh prompt "抓取 example.com 首页并总结"   # 非交互任务：跑完打印结果，可进脚本 / CI
-dsh read https://example.com/           # 直接读网页：不调模型、不需要 key，验网络读取
-dsh doctor                              # 环境自检：Node / 密钥 / 端点 / 目录 / 工具 / SSH
-dsh remote 4090 --prompt "查看 GPU 状态"  # 远端跑同一个 prompt，输出流回本地
-```
+内核只有 API，`ruoxi` 是把内核接到人手上的那一层。五条命令各管一件事：
 
 ```bash
-npm run build && npm link   # 之后可在任意目录调用 dsh；不装就用 npm run dsh -- <参数>
+ruoxi                                     # 交互式聊天：多轮，同一会话保留上下文
+ruoxi prompt "抓取 example.com 首页并总结"   # 非交互任务：跑完打印结果，可进脚本 / CI
+ruoxi read https://example.com/           # 直接读网页：不调模型、不需要 key，验网络读取
+ruoxi doctor                              # 环境自检：Node / 密钥 / 端点 / 目录 / 工具 / SSH
+ruoxi remote 4090 --prompt "查看 GPU 状态"  # 远端跑同一个 prompt，输出流回本地
+```
+
+```bash
+npm run build && npm link   # 之后可在任意目录调用 ruoxi；不装就用 npm run ruoxi -- <参数>
 ```
 
 ```
-$ dsh
-dsh 0.1.0 | model=deepseek-chat | endpoint=https://api.deepseek.com | 主机=未限制 | 工具=4
-= 会话启动 agent=dsh llm=openai-compatible:deepseek-chat tools=4
+$ ruoxi
+ruoxi 0.1.0 | model=deepseek-chat | endpoint=https://api.deepseek.com | 主机=未限制 | 工具=4
+= 会话启动 agent=ruoxi llm=openai-compatible:deepseek-chat tools=4
 
 输入任务开始对话；/help 查看命令，/exit 退出。
 
-dsh> 搜一下 4090 的显存规格
+ruoxi> 搜一下 4090 的显存规格
 · 第1轮助手：（发起 1 个工具调用）
   -> web_search {"query":"4090 显存 规格","limit":5}
   <- web_search ok（1234 字）
@@ -156,11 +156,11 @@ dsh> 搜一下 4090 的显存规格
 
 三个要点：
 
-- **聊天不需要额外的记忆模块**：一个 `dsh` 进程只建一个 `Session`，每行输入只是追加一条 `user` 消息再跑 loop，所以追问天然带上下文；`/reset` 就是换一个 `Session`。
+- **聊天不需要额外的记忆模块**：一个 `ruoxi` 进程只建一个 `Session`，每行输入只是追加一条 `user` 消息再跑 loop，所以追问天然带上下文；`/reset` 就是换一个 `Session`。
 - **`doctor` 分三档而不是二值**：缺密钥、搜索端点不通只 `warn`（离线能力仍可用），密钥被拒或目录不可写才 `fail`。默认退出码 0，加 `--strict` 才让警告也返回非 0 —— 这样它能直接当 CI 冒烟检查。
-- **`remote` 就是一条 ssh**：`ssh -- <host> 'dsh prompt ...'`，不做常驻服务、不做端口转发；主机名直接用 `~/.ssh/config` 的别名，任务文本经单引号转义后作为参数传递。
+- **`remote` 就是一条 ssh**：`ssh -- <host> 'ruoxi prompt ...'`，不做常驻服务、不做端口转发；主机名直接用 `~/.ssh/config` 的别名，任务文本经单引号转义后作为参数传递。
 
-完整参数表、`/` 命令、退出码与已知限制见 [命令行 dsh](docs/cli.md)。
+完整参数表、`/` 命令、退出码与已知限制见 [命令行 ruoxi](docs/cli.md)。
 
 ## 项目结构
 
@@ -176,7 +176,7 @@ agent-harness/
 │  ├─ system-prompt/           按工具集与作用域动态拼提示词
 │  ├─ agent-loop/              主循环（唯一控制流）
 │  ├─ agent/                   装配成 runAgent
-│  └─ cli/                     命令行 dsh：args / config / chat / prompt / read / doctor / remote
+│  └─ cli/                     命令行 ruoxi：args / config / chat / prompt / read / doctor / remote
 ├─ examples/                   ← 可运行示例
 │  ├─ cli.ts                   端到端闭环（demo / demo:live）
 │  ├─ mock-site.ts             本地 mock 站点
@@ -189,7 +189,7 @@ agent-harness/
 └─ package.json / tsconfig.json / package-lock.json / LICENSE / .gitignore / .gitattributes / .editorconfig
 ```
 
-**分层原则**：`src/cli/`、`examples/`、`tests/` 单向依赖内核，内核不反向依赖它们。编译产物按目录分开落在 `build/`，内核单独位于 `build/src/`，可独立引用；`package.json` 的 `bin.dsh` 指向 `build/src/cli/entry.js`。工作区同级的 `deliverables/` 存放报告类交付物，不纳入版本控制。
+**分层原则**：`src/cli/`、`examples/`、`tests/` 单向依赖内核，内核不反向依赖它们。编译产物按目录分开落在 `build/`，内核单独位于 `build/src/`，可独立引用；`package.json` 的 `bin.ruoxi` 指向 `build/src/cli/entry.js`。工作区同级的 `deliverables/` 存放报告类交付物，不纳入版本控制。
 
 ## 系统怎么跑
 
@@ -220,7 +220,7 @@ flowchart LR
 | 系统提示词 | `src/system-prompt/` | 按当前工具集与作用域动态拼装 |
 | 主循环 | `src/agent-loop/` | **唯一控制流**：`llm.chat → tool_calls → 执行 → 回填 → 再问模型` |
 | 装配 | `src/agent/` | `runAgent`：建工具表、建会话、塞提示词、调主循环 |
-| 命令行 | `src/cli/` | `dsh` 五个子命令；只做参数、配置、渲染与分派，不含业务逻辑 |
+| 命令行 | `src/cli/` | `ruoxi` 五个子命令；只做参数、配置、渲染与分派，不含业务逻辑 |
 | 公共出口 | `src/index.ts` | 上层唯一 import 入口 |
 
 ## 四个设计决定
@@ -241,7 +241,7 @@ flowchart LR
 
 | 状态 | 能力 |
 | --- | --- |
-| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与五个内置工具（含零依赖 `web_search`：360 / 必应 / 百度 / DuckDuckGo / Tavily 多后端）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 76 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `dsh`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
+| ✅ 已跑通 | 消息协议、DeepSeek 与离线脚本模型、工具注册与五个内置工具（含零依赖 `web_search`：360 / 必应 / 百度 / DuckDuckGo / Tavily 多后端）、会话双记录、作用域与重定向复查、agent 主循环、全部失败路径与模型适配器的 76 项测试、离线端到端闭环（含真实 socket 读取）、底层 `fetch` 自检、多平台 CI、命令行 `ruoxi`（交互 / 一次性 / 直读网页 / 自检 / 远端） |
 | 🔜 下一步 | 真实站点任务编排、URL 归一化与去重、限速与 `robots.txt`、批量并发抓取、结果结构化与清洗 |
 | 🧩 后续 | 流式输出、断点续爬、会话持久化、真实模型回归、可观测面板 |
 
@@ -283,7 +283,7 @@ console.log(result.status, result.turns, result.text);
 | 文档 | 内容 |
 | --- | --- |
 | [README.md](README.md) | 项目目标、快速开始、命令行、结构、现状与路线图 |
-| [docs/cli.md](docs/cli.md) | `dsh` 五个子命令、参数与环境变量、`web_search` 端点选择、退出码、省钱指南 |
+| [docs/cli.md](docs/cli.md) | `ruoxi` 五个子命令、参数与环境变量、`web_search` 端点选择、退出码、省钱指南 |
 | [docs/architecture.md](docs/architecture.md) | 分层、数据流、四个设计决定、失败路径、扩展点、编译布局 |
 | [docs/fetch-baseline.md](docs/fetch-baseline.md) | 底层 `fetch` 的运行时事实、实测结论与内核代码对应 |
 | [docs/contributing.md](docs/contributing.md) | 目录规则、commit 规范、环境变量、结构演进 |
@@ -295,6 +295,6 @@ console.log(result.status, result.turns, result.text);
 | Node.js | ≥ 18（内置 fetch），实测 18.20.8 / 22.22.2 |
 | TypeScript | `^5.6`（devDependency，锁文件固定 5.9.3） |
 | 真实模型 | DeepSeek 系列：`deepseek-chat`（官方端点）或 `deepseek-v4.1-flash-1017`（阿里云百炼，只设 `DASHSCOPE_API_KEY` 时自动切换），OpenAI 兼容协议 |
-| 可选覆盖 | `DSH_MODEL` / `DEEPSEEK_MODEL`、`DSH_BASE_URL` / `DEEPSEEK_BASE_URL`、`DSH_API_KEY` / `DASHSCOPE_API_KEY`、`DSH_SEARCH_ENDPOINT`、`DSH_REMOTE_BIN` |
+| 可选覆盖 | `RUOXI_MODEL` / `DEEPSEEK_MODEL`、`RUOXI_BASE_URL` / `DEEPSEEK_BASE_URL`、`RUOXI_API_KEY` / `DASHSCOPE_API_KEY`、`RUOXI_SEARCH_ENDPOINT`、`RUOXI_REMOTE_BIN` |
 
 **提交约定**：一个主题一个 commit，用 `feat:` / `fix:` / `docs:` / `chore:` / `refactor:` / `test:` 前缀写清「改了什么、为什么」；不提交 `node_modules/`、`build/`、`out/`、`.env`，API key 只从环境变量读。详见 [开发与提交约定](docs/contributing.md)。

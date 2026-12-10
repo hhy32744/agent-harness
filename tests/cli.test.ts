@@ -3,7 +3,7 @@
  *
  * 覆盖四类：
  *   1) 参数解析（纯函数，最容易写错也最容易测）
- *   2) 配置优先级（命令行 > DSH_* > DEEPSEEK_* > 默认）
+ *   2) 配置优先级（命令行 > RUOXI_* > DEEPSEEK_* > 默认）
  *   3) 交互会话的上下文保持（这是"聊天"能不能用的唯一关键点）
  *   4) doctor / remote 的判定与命令拼装
  */
@@ -85,7 +85,7 @@ test("--allow-host 支持 URL、通配符与去重", () => {
   assert.deepEqual(parseHosts(undefined), []);
 });
 
-// ===== 网络读取（dsh read）=====
+// ===== 网络读取（ruoxi read）=====
 
 test("read 子命令解析 URL 与三个开关", () => {
   const cmd = parseArgv(["read", "https://example.com/", "--raw", "--full", "--max-bytes", "2048"]);
@@ -180,10 +180,10 @@ test("formatRead 默认截断正文，--full 时给全部", () => {
 
 // ===== 配置优先级 =====
 
-test("配置优先级：命令行 > DSH_* > DEEPSEEK_* > 默认", () => {
-  const env = { DSH_API_KEY: "k-dsh", DEEPSEEK_API_KEY: "k-ds", DEEPSEEK_MODEL: "deepseek-reasoner", DSH_MODE: "" };
+test("配置优先级：命令行 > RUOXI_* > DEEPSEEK_* > 默认", () => {
+  const env = { RUOXI_API_KEY: "k-ruoxi", DEEPSEEK_API_KEY: "k-ds", DEEPSEEK_MODEL: "deepseek-reasoner", RUOXI_MODE: "" };
   const config = resolveConfig({ hosts: [], json: false, quiet: false }, env);
-  assert.equal(config.apiKey, "k-dsh");
+  assert.equal(config.apiKey, "k-ruoxi");
   assert.equal(config.model, "deepseek-reasoner");
   assert.equal(config.baseUrl, "https://api.deepseek.com");
   assert.deepEqual(config.tools, ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"]);
@@ -219,12 +219,12 @@ test("多个密钥并存时 DASHSCOPE 兜底，不抢已有 provider 的默认�
   assert.equal(withDeepseek.baseUrl, "https://api.deepseek.com");
   assert.equal(withDeepseek.model, "deepseek-chat");
 
-  const withDsh = resolveConfig(
+  const withRuoxi = resolveConfig(
     { hosts: [], json: false, quiet: false },
-    { DASHSCOPE_API_KEY: "sk-dash", DSH_API_KEY: "sk-dsh" },
+    { DASHSCOPE_API_KEY: "sk-dash", RUOXI_API_KEY: "sk-ruoxi" },
   );
-  assert.equal(withDsh.apiKey, "sk-dsh");
-  assert.equal(withDsh.model, "deepseek-chat");
+  assert.equal(withRuoxi.apiKey, "sk-ruoxi");
+  assert.equal(withRuoxi.model, "deepseek-chat");
 });
 
 // ===== 交互会话 =====
@@ -351,7 +351,7 @@ const okFetch = (async (input: RequestInfo | URL) => {
 }) as typeof fetch;
 
 test("doctor：没有密钥时只警告，不判定失败", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "dsh-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
   const report = await runDoctor({ env: {}, cwd, fetchImpl: okFetch, sshConfigPath: join(cwd, "no-config") });
 
   const key = report.checks.find((c) => c.name === "模型密钥");
@@ -361,12 +361,12 @@ test("doctor：没有密钥时只警告，不判定失败", async () => {
 });
 
 test("doctor：有密钥且端点可用时全部通过，能报出模型数量", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "dsh-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
   const cfg = join(cwd, "config");
   await writeFile(cfg, "Host 4090\n  HostName 10.0.0.2\nHost node03 *.wild\n", "utf8");
 
   const report = await runDoctor({
-    env: { DSH_API_KEY: "sk-1234567890abcdef" },
+    env: { RUOXI_API_KEY: "sk-1234567890abcdef" },
     cwd,
     fetchImpl: okFetch,
     sshConfigPath: cfg,
@@ -383,11 +383,11 @@ test("doctor：有密钥且端点可用时全部通过，能报出模型数量",
 });
 
 test("doctor：密钥被拒绝判为失败，退出码非 0", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "dsh-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
   const deny = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
 
   const report = await runDoctor({
-    env: { DSH_API_KEY: "sk-bad-key-000000" },
+    env: { RUOXI_API_KEY: "sk-bad-key-000000" },
     cwd,
     fetchImpl: deny,
     sshConfigPath: join(cwd, "none"),
@@ -419,12 +419,12 @@ test("远端命令按参数整体引用，不会把任务文本拆成 shell 命�
 
   const cmd = buildRemoteCommand(
     { kind: "prompt", task: "查看 GPU 状态; rm -rf /" },
-    { bin: "dsh", hosts: ["node03"], maxTurns: 3 },
+    { bin: "ruoxi", hosts: ["node03"], maxTurns: 3 },
   );
-  assert.equal(cmd, `dsh prompt '查看 GPU 状态; rm -rf /' --allow-host node03 --max-turns 3`);
+  assert.equal(cmd, `ruoxi prompt '查看 GPU 状态; rm -rf /' --allow-host node03 --max-turns 3`);
 
-  assert.deepEqual(buildSshArgv("4090", "dsh", { interactive: true }), ["ssh", "-t", "--", "4090", "dsh"]);
-  assert.deepEqual(buildSshArgv("4090", "dsh prompt hi"), ["ssh", "--", "4090", "dsh prompt hi"]);
+  assert.deepEqual(buildSshArgv("4090", "ruoxi", { interactive: true }), ["ssh", "-t", "--", "4090", "ruoxi"]);
+  assert.deepEqual(buildSshArgv("4090", "ruoxi prompt hi"), ["ssh", "--", "4090", "ruoxi prompt hi"]);
 });
 
 // ===== 主入口分派 =====
@@ -433,7 +433,7 @@ test("main：help 返回 0；缺密钥的 prompt 返回 2 并给出提示", asyn
   const helpOut: string[] = [];
   const helpCode = await main(["help"], { env: {}, io: { out: (l = "") => helpOut.push(l), err: () => {} } });
   assert.equal(helpCode, 0);
-  assert.match(helpOut.join("\n"), /dsh prompt/);
+  assert.match(helpOut.join("\n"), /ruoxi prompt/);
 
   const errOut: string[] = [];
   const code = await main(["prompt", "随便跑个任务"], {
@@ -638,17 +638,17 @@ test("web_search 支持强制指定 provider，不会偷偷换引擎", async () 
   assert.match(calls[0]!, /so\.com/);
 });
 
-// ---------- .env 载入（让 npm run dsh 开箱即用） ----------
+// ---------- .env 载入（让 npm run ruoxi 开箱即用） ----------
 
 test(".env：解析引号/注释/export 前缀，且不覆盖已有环境变量", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "dsh-env-"));
+  const dir = await mkdtemp(join(tmpdir(), "ruoxi-env-"));
   await writeFile(
     join(dir, ".env"),
     [
       "# 注释行应被忽略",
       "",
       'DASHSCOPE_API_KEY="sk-from-file"',
-      "export DSH_MODEL=qwen-plus",
+      "export RUOXI_MODEL=qwen-plus",
       "BAD LINE WITHOUT EQUALS",
       "EMPTY=",
     ].join("\n"),
@@ -656,18 +656,18 @@ test(".env：解析引号/注释/export 前缀，且不覆盖已有环境变量"
   );
 
   // 环境变量里已有的键必须赢，否则「我明明 export 了」会变成最难查的问题
-  const env: NodeJS.ProcessEnv = { DSH_MODEL: "from-shell" };
+  const env: NodeJS.ProcessEnv = { RUOXI_MODEL: "from-shell" };
   const info = loadDotEnv(dir, env);
 
   assert.equal(env.DASHSCOPE_API_KEY, "sk-from-file"); // 引号被剥掉
-  assert.equal(env.DSH_MODEL, "from-shell"); // 未被文件覆盖
+  assert.equal(env.RUOXI_MODEL, "from-shell"); // 未被文件覆盖
   assert.deepEqual(info.applied, ["DASHSCOPE_API_KEY"]);
-  assert.deepEqual(info.skipped, ["DSH_MODEL"]);
+  assert.deepEqual(info.skipped, ["RUOXI_MODEL"]);
   assert.deepEqual(info.ignoredLines, [5, 6]); // 无等号行、空值行
 });
 
 test(".env：文件不存在时静默返回，不报错也不注入任何键", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "dsh-env-empty-"));
+  const dir = await mkdtemp(join(tmpdir(), "ruoxi-env-empty-"));
   const env: NodeJS.ProcessEnv = {};
   const info = loadDotEnv(dir, env);
   assert.equal(info.file, undefined);

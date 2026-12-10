@@ -2,11 +2,11 @@
  * 命令行解析：纯函数，不碰 IO，方便直接单测。
  *
  * 支持的命令：
- *   dsh                              启动交互式聊天
- *   dsh prompt <任务文本>            启动一个非交互任务
- *   dsh read <url>                   直接调用 web_fetch 读一个页面（不需要模型 key）
- *   dsh doctor                       环境与配置检查
- *   dsh remote <host> --prompt <文本> 在远端起一个任务，跑完把结果带回来
+ *   ruoxi                              启动交互式聊天
+ *   ruoxi prompt <任务文本>            启动一个非交互任务
+ *   ruoxi read <url>                   直接调用 web_fetch 读一个页面（不需要模型 key）
+ *   ruoxi doctor                       环境与配置检查
+ *   ruoxi remote <host> --prompt <文本> 在远端起一个任务，跑完把结果带回来
  */
 
 export class UsageError extends Error {
@@ -125,7 +125,7 @@ function readFlags(argv: readonly string[]): FlagBag {
     }
 
     const known = ["json", "quiet", "strict", "help", "version", "follow", "raw", "full"];
-    if (!known.includes(name)) throw new UsageError(`未知参数 --${name}`, "运行 dsh help 查看全部参数");
+    if (!known.includes(name)) throw new UsageError(`未知参数 --${name}`, "运行 ruoxi help 查看全部参数");
     flags.set(name, true);
   }
 
@@ -205,7 +205,7 @@ export function parseArgv(argv: readonly string[]): Command {
   switch (head) {
     case "chat":
     case "repl":
-      if (rest.length > 0) throw new UsageError(`chat 不接受位置参数：${rest.join(" ")}`, "要跑一次任务请用 dsh prompt <文本>");
+      if (rest.length > 0) throw new UsageError(`chat 不接受位置参数：${rest.join(" ")}`, "要跑一次任务请用 ruoxi prompt <文本>");
       return { kind: "chat", options };
 
     case "tui":
@@ -222,7 +222,7 @@ export function parseArgv(argv: readonly string[]): Command {
           operation = { action: "list" };
           break;
         case "use":
-          if (!arg) throw new UsageError("preset use 需要预设 id", "例如 dsh preset use builtin:search-only");
+          if (!arg) throw new UsageError("preset use 需要预设 id", "例如 ruoxi preset use builtin:search-only");
           operation = { action: "use", id: arg };
           break;
         case "on":
@@ -240,7 +240,7 @@ export function parseArgv(argv: readonly string[]): Command {
           break;
         case "import": {
           const file = arg ?? str(flags, "file");
-          if (!file) throw new UsageError("preset import 需要文件路径", "例如 dsh preset import presets.json --file ./list.json");
+          if (!file) throw new UsageError("preset import 需要文件路径", "例如 ruoxi preset import presets.json --file ./list.json");
           operation = { action: "import", file };
           break;
         }
@@ -252,13 +252,13 @@ export function parseArgv(argv: readonly string[]): Command {
 
     case "prompt": {
       const task = rest.join(" ").trim();
-      if (!task) throw new UsageError("prompt 需要任务文本", '例如 dsh prompt "抓取 example.com 首页并总结"');
+      if (!task) throw new UsageError("prompt 需要任务文本", '例如 ruoxi prompt "抓取 example.com 首页并总结"');
       return { kind: "prompt", task, options };
     }
 
     case "read": {
       const url = rest[0];
-      if (!url) throw new UsageError("read 需要一个 URL", "例如 dsh read https://example.com/");
+      if (!url) throw new UsageError("read 需要一个 URL", "例如 ruoxi read https://example.com/");
       if (rest.length > 1) throw new UsageError(`read 只接受一个 URL，多余的：${rest.slice(1).join(" ")}`);
       return {
         kind: "read",
@@ -276,7 +276,7 @@ export function parseArgv(argv: readonly string[]): Command {
 
     case "remote": {
       const host = rest[0];
-      if (!host) throw new UsageError("remote 需要目标主机", "例如 dsh remote 4090 --prompt \"检查 GPU 占用\"");
+      if (!host) throw new UsageError("remote 需要目标主机", "例如 ruoxi remote 4090 --prompt \"检查 GPU 占用\"");
       if (rest.length > 1) throw new UsageError(`remote 只接受一个主机名，多余的：${rest.slice(1).join(" ")}`);
       return { kind: "remote", host, prompt: str(flags, "prompt"), options };
     }
@@ -288,20 +288,20 @@ export function parseArgv(argv: readonly string[]): Command {
       return { kind: "version" };
 
     default:
-      throw new UsageError(`未知子命令 ${head}`, "可用：dsh / dsh tui / dsh preset / dsh prompt / dsh read / dsh doctor / dsh remote");
+      throw new UsageError(`未知子命令 ${head}`, "可用：ruoxi / ruoxi tui / ruoxi preset / ruoxi prompt / ruoxi read / ruoxi doctor / ruoxi remote");
   }
 }
 
-export const HELP_TEXT = `dsh —— 由大模型驱动的网页爬取 agent
+export const HELP_TEXT = `ruoxi —— 由大模型驱动的网页爬取 agent
 
 用法：
-  dsh                                  启动交互式聊天（多轮，同一会话保留上下文）
-  dsh tui                              终端界面（banner / 工具时间线 / 状态栏 / 会话落盘）
-  dsh preset [list|use <id>|on <id>|off <id>|export|import <file>]  管理智能体预设
-  dsh prompt "<任务文本>"               启动一个非交互任务，跑完打印结果
-  dsh read <url>                       直接读一个网页并打印正文（不调用模型，不需要 key）
-  dsh doctor                           检查 Node / 密钥 / 模型端点 / 目录 / 工具 / SSH
-  dsh remote <host> [--prompt "<文本>"] 在远端执行任务（走 ssh，不带 --prompt 则开远端交互）
+  ruoxi                                  启动交互式聊天（多轮，同一会话保留上下文）
+  ruoxi tui                              终端界面（banner / 工具时间线 / 状态栏 / 会话落盘）
+  ruoxi preset [list|use <id>|on <id>|off <id>|export|import <file>]  管理智能体预设
+  ruoxi prompt "<任务文本>"               启动一个非交互任务，跑完打印结果
+  ruoxi read <url>                       直接读一个网页并打印正文（不调用模型，不需要 key）
+  ruoxi doctor                           检查 Node / 密钥 / 模型端点 / 目录 / 工具 / SSH
+  ruoxi remote <host> [--prompt "<文本>"] 在远端执行任务（走 ssh，不带 --prompt 则开远端交互）
 
 read 专用参数：
   --raw                   打印原始 HTML，不做正文提取
@@ -309,7 +309,7 @@ read 专用参数：
   --max-bytes <n>         最多读多少字节，默认 262144，上限 524288
 
 通用参数：
-  --model <name>          模型名，默认取 DSH_MODEL / DEEPSEEK_MODEL，再退到 deepseek-chat
+  --model <name>          模型名，默认取 RUOXI_MODEL / DEEPSEEK_MODEL，再退到 deepseek-chat
                           （只设 DASHSCOPE_API_KEY 时默认 DeepSeek 系列 deepseek-v4.1-flash-1017）
   --base-url <url>        OpenAI 兼容端点，默认 https://api.deepseek.com
                           （只设 DASHSCOPE_API_KEY 时默认阿里云兼容端点）
@@ -324,22 +324,21 @@ read 专用参数：
   -v, --version           显示版本
 
 环境变量：
-  DSH_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY
+  RUOXI_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY
                                   模型密钥，按此顺序取第一个；阿里云只需这一个变量
-  DSH_BASE_URL / DSH_MODEL        端点与模型
-  DSH_SEARCH_PROVIDER             web_search 后端：auto/so(360)/bing/baidu/duckduckgo/tavily（默认 auto）
-  DSH_SEARCH_ENDPOINT             自定义 HTML 搜索页地址（SearXNG 等），设了就不再走内置引擎链
-  DSH_TAVILY_KEY                  配了就优先用 Tavily（结果更稳，需额度）
-  DSH_TAVILY_KEY                  Tavily API key（仅 tavily 后端用）
-  DSH_HOME                        配置目录，预设存 $DSH_HOME/presets.json，默认 ~/.dsh
-  DSH_PRESET                      默认预设 id（也可用 --preset 覆盖）
-  DSH_REMOTE_BIN                  remote 子命令在远端执行的命令名，默认 dsh
+  RUOXI_BASE_URL / RUOXI_MODEL        端点与模型
+  RUOXI_SEARCH_PROVIDER             web_search 后端：auto/so(360)/bing/baidu/duckduckgo/tavily（默认 auto）
+  RUOXI_SEARCH_ENDPOINT             自定义 HTML 搜索页地址（SearXNG 等），设了就不再走内置引擎链
+  RUOXI_TAVILY_KEY                  Tavily API key；配了就优先用 Tavily（结果更稳，需额度）
+  RUOXI_HOME                        配置目录，预设存 $RUOXI_HOME/presets.json，默认 ~/.ruoxi
+  RUOXI_PRESET                      默认预设 id（也可用 --preset 覆盖）
+  RUOXI_REMOTE_BIN                  remote 子命令在远端执行的命令名，默认 ruoxi
 
 示例：
-  dsh read https://example.com/                    # 不配 key 也能跑，验网络读取能力
-  dsh tui                                          # 启动 TUI，输入任务后看 web-search 时间线
-  dsh preset list                                  # 查看/管理预设
-  dsh prompt "搜索 agent 的最新进展，挑 3 条总结" --allow-host api.deepseek.com
-  dsh remote 4090 --prompt "查看 GPU 状态并汇总"
-  dsh --allow-host example.com --preset builtin:search-only
+  ruoxi read https://example.com/                    # 不配 key 也能跑，验网络读取能力
+  ruoxi tui                                          # 启动 TUI，输入任务后看 web-search 时间线
+  ruoxi preset list                                  # 查看/管理预设
+  ruoxi prompt "搜索 agent 的最新进展，挑 3 条总结" --allow-host api.deepseek.com
+  ruoxi remote 4090 --prompt "查看 GPU 状态并汇总"
+  ruoxi --allow-host example.com --preset builtin:search-only
 `;

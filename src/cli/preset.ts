@@ -1,5 +1,5 @@
 /**
- * `dsh preset` 子命令：列出 / 激活 / 启停 / 导出 / 导入预设。
+ * `ruoxi preset` 子命令：列出 / 激活 / 启停 / 导出 / 导入预设。
  * 只做配置管理，不装配 LLM；导出的是元信息清单，避免把提示词/名单写进分享文件。
  */
 import { readFile } from "node:fs/promises";
@@ -31,7 +31,7 @@ export async function runPresetCommand(
         });
         io.out(`预设（当前激活：${manager.active?.name ?? "无"}）`);
         io.out(rows.join("\n"));
-        io.out("提示：dsh preset use <id> 激活；on/off 启停；export/import 分享元信息。");
+        io.out("提示：ruoxi preset use <id> 激活；on/off 启停；export/import 分享元信息。");
       }
       return 0;
     }
@@ -42,7 +42,7 @@ export async function runPresetCommand(
         io.out(`已激活预设 ${manager.active?.name} (${operation.id})`);
         return 0;
       } catch (err) {
-        io.err(`dsh: ${err instanceof Error ? err.message : String(err)}`);
+        io.err(`ruoxi: ${err instanceof Error ? err.message : String(err)}`);
         return 1;
       }
     case "on":
@@ -53,7 +53,7 @@ export async function runPresetCommand(
         io.out(`预设 ${operation.id} 已${operation.action === "on" ? "启用" : "禁用"}`);
         return 0;
       } catch (err) {
-        io.err(`dsh: ${err instanceof Error ? err.message : String(err)}`);
+        io.err(`ruoxi: ${err instanceof Error ? err.message : String(err)}`);
         return 1;
       }
     case "export": {
@@ -70,7 +70,7 @@ export async function runPresetCommand(
         io.out(`导入完成：更新 ${updated} 项，跳过 ${skipped} 项（本地不存在的 id）`);
         return 0;
       } catch (err) {
-        io.err(`dsh: 导入失败：${err instanceof Error ? err.message : String(err)}`);
+        io.err(`ruoxi: 导入失败：${err instanceof Error ? err.message : String(err)}`);
         return 1;
       }
     }
