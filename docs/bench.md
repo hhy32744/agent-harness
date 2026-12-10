@@ -119,6 +119,15 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 覆盖范围包括：stdout、stderr、轨迹的 `content` / `arguments` / `result`，以及最终的 `answer`。
 
+## Token 与耗时预算
+
+榜单先比准确率、再比总 token、最后比耗时，所以"答对"之后省 token 直接换排名。实测最大的浪费不是搜索，而是**把整页 HTML 灌给模型**：
+
+- `web_fetch` 默认只回填正文（`htmlToText` 去脚本/样式/导航），默认 12000 字符、上限 40000，返回 `text` 而不是 `html`；
+- 需要原始 HTML（交给 `extract_links` / `extract_images`）时传 `raw: true`；
+- 一页 20 万字节的 HTML ≈ 5 万 token，而同样的正文只有 3~5k token；更关键的是**每次请求都会重发整段上下文**，轮次越多成本越接近平方级；
+- 因此默认轮次收到 8 轮、工具调用 14 次，并且提示词要求"能直接答就直接答、同一页不抓第二次"。
+
 ## 多模态（图片附件）
 
 平台的第一题就是「看索引卡作答」：答案线索只存在于像素里，纯文本 agent 搜多少次都只能猜。
@@ -193,7 +202,7 @@ ruoxi.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
 cat answer.txt && head -3 trace.jsonl
 ```
 
-仓库里还带了 23 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
+仓库里还带了 24 项自动化测试（`npm test` 中的 `tests/bench.test.ts`），
 其中两项是**真子进程 + 真 HTTP 服务**的端到端：一项校验完整契约，另一项校验模型不可达时的降级行为。
 
 ## 常见失败与排查
@@ -204,7 +213,7 @@ cat answer.txt && head -3 trace.jsonl
 | `output_error`：轨迹某行格式错误 | 写到一半被截断，或出现了空行 | 不要自己拼 JSONL，用 `src/bench/trace.ts`；它按整行写并在超限时停写 |
 | `output_error`：文件缺失 / 简介为空 | 产物没真的落盘，或只写了绝对路径 | 用 `write_file` 写进工作目录；简介由收集器自动生成，不要手写空串 |
 | 每题都是 `error`，answer 是 `fetch failed` | `--baseurl` 不可达或凭据过期 | `curl <baseurl>/models -H "authorization: Bearer <key>"` 先验 |
-| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `RUOXI_BENCH_MAX_TURNS`（默认 16）；提示词已要求「接近上限立刻收敛」 |
+| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `RUOXI_BENCH_MAX_TURNS`（默认 8）；提示词已要求「接近上限立刻收敛」 |
 
 ## 环境变量（可选）
 
@@ -212,7 +221,7 @@ cat answer.txt && head -3 trace.jsonl
 | --- | --- | --- |
 | `RUOXI_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
 | `RUOXI_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
-| `RUOXI_BENCH_MAX_TURNS` | 10 | agent 最大轮次 |
-| `RUOXI_BENCH_MAX_TOOL_CALLS` | 32 | 单题工具调用上限 |
+| `RUOXI_BENCH_MAX_TURNS` | 8 | agent 最大轮次（最后 2 轮收工具） |
+| `RUOXI_BENCH_MAX_TOOL_CALLS` | 14 | 单题工具调用上限 |
 | `RUOXI_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
 | `RUOXI_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |

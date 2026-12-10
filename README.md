@@ -197,7 +197,7 @@ agent-harness/
 │  ├─ cli.ts                   端到端闭环（demo / demo:live）
 │  ├─ mock-site.ts             本地 mock 站点
 │  └─ fetch-basics.ts          底层抓取能力自检（demo:fetch）
-├─ tests/                       ← 101 个用例（core 19 + cli 38 + features 21 + bench 23）
+├─ tests/                       ← 102 个用例（core 20 + cli 38 + features 21 + bench 23）
 ├─ scripts/setup.sh            ← Linux 一键装环境与自检
 ├─ docs/                       ← 架构、命令行、底层能力、开发约定
 ├─ .github/workflows/ci.yml    ← 多平台自动验证

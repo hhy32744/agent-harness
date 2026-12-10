@@ -6,22 +6,31 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import type { ToolDefinition } from "../types";
+import { htmlToText } from "./html";
 import { readNumber as num, readString as str, stripTags } from "./params";
 
 const USER_AGENT = "agent-harness/0.1 (+crawler agent)";
 const MAX_BYTES = 512 * 1024;
+/** 正文默认回填多少字符：12k 字符 ≈ 4k token，够读完一篇新闻稿又不至于把上下文撑爆 */
+const DEFAULT_TEXT_CHARS = 12_000;
+const MAX_TEXT_CHARS = 40_000;
 
 /** 抓取一个 URL，返回 JSON 字符串（状态码 / 体积 / 正文）。工具名 web_fetch 对应验收清单里的「web-fetch」。 */
 export const fetchUrlTool: ToolDefinition = {
   name: "web_fetch",
   description:
-    "抓取一个 http/https 页面，返回 JSON：{url,status,contentType,bytes,truncated,html}。" +
+    "抓取一个 http/https 页面，默认返回**正文纯文本**（去掉脚本/样式/导航），JSON：{url,status,contentType,bytes,chars,truncated,text}。" +
+    "需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
     "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
   parameters: {
     type: "object",
     properties: {
       url: { type: "string", description: "绝对 URL，例如 https://example.com/" },
-      maxBytes: { type: "number", description: "回填给模型的正文最大字节数，超出会截断，默认 524288" },
+      maxBytes: {
+        type: "number",
+        description: "回填给模型的最大长度：text 模式按字符计（默认 12000，上限 40000），raw 模式按字节计（默认 524288）",
+      },
+      raw: { type: "boolean", description: "true 时返回原始 HTML，默认 false 返回正文纯文本" },
     },
     required: ["url"],
     additionalProperties: false,
@@ -47,6 +56,33 @@ export const fetchUrlTool: ToolDefinition = {
     }
 
     const buf = Buffer.from(await resp.arrayBuffer());
+    const contentType = resp.headers.get("content-type") ?? "";
+    // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源（一页 20 万字节 ≈ 5 万 token）
+    if (!wantsRaw(input) && looksLikeHtml(contentType, buf)) {
+      const text = htmlToText(buf.toString("utf8"));
+      const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
+      const clipped = text.length > charLimit;
+      ctx.logger("fetch.done", {
+        url: finalUrl.toString(),
+        status: resp.status,
+        bytes: buf.byteLength,
+        chars: text.length,
+        ms: Date.now() - started,
+      });
+      return {
+        content: JSON.stringify({
+          url: finalUrl.toString(),
+          status: resp.status,
+          contentType,
+          bytes: buf.byteLength,
+          chars: text.length,
+          truncated: clipped,
+          text: clipped ? text.slice(0, charLimit) : text,
+        }),
+        isError: false,
+      };
+    }
+
     const truncated = buf.byteLength > limit;
     const body = (truncated ? buf.subarray(0, limit) : buf).toString("utf8");
 
@@ -65,7 +101,7 @@ export const fetchUrlTool: ToolDefinition = {
           url: finalUrl.toString(),
           status: resp.status,
           statusText: resp.statusText,
-          contentType: resp.headers.get("content-type") ?? "",
+          contentType,
           bytes: buf.byteLength,
           hint: `抓取失败（HTTP ${resp.status}）。可尝试换一个 URL，或直接用已搜到的信息作答。`,
         }),
@@ -77,7 +113,7 @@ export const fetchUrlTool: ToolDefinition = {
       content: JSON.stringify({
         url: finalUrl.toString(),
         status: resp.status,
-        contentType: resp.headers.get("content-type") ?? "",
+        contentType,
         bytes: buf.byteLength,
         truncated,
         html: body,
@@ -283,5 +319,17 @@ export const saveMarkdownTool: ToolDefinition = {
     };
   },
 };
+
+function wantsRaw(input: Record<string, unknown>): boolean {
+  return input.raw === true;
+}
+
+/** content-type 不可靠（不少站点给 text/plain），再嗅一眼前几个字节 */
+function looksLikeHtml(contentType: string, buf: Buffer): boolean {
+  if (/html|xml/i.test(contentType)) return true;
+  if (contentType && !/text\//i.test(contentType)) return false;
+  const head = buf.subarray(0, 200).toString("utf8").trimStart().toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html") || head.includes("<head");
+}
 
 export const webTools: ToolDefinition[] = [fetchUrlTool, extractLinksTool, extractImagesTool, saveMarkdownTool];

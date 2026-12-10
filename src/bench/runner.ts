@@ -30,10 +30,11 @@ import { TraceWriter } from "./trace";
 import { REATTACH_LIMIT_BYTES, buildUserContent, loadImages, VisionLLM } from "./vision";
 
 const DEFAULTS = {
-  // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上；
-  // accuracy@1 优先，所以目标是"搜到能答的信息就停"。
-  maxTurns: 10,
-  maxToolCalls: 32,
+  // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上：
+  // token 是第二排名指标，而上下文每多一轮就整段重算一次，成本接近轮次的平方。
+  // accuracy@1 优先，所以目标是"能答就答，搜到能答的信息就停"。
+  maxTurns: 8,
+  maxToolCalls: 14,
   maxOutputChars: 12000,
   toolTimeoutMs: 30000,
   /**

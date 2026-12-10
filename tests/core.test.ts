@@ -237,7 +237,7 @@ test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async
   const scope = Scope.crawler([new URL(s.baseUrl).hostname]);
 
   const fetched = await registry.invoke(
-    { id: "c1", name: "web_fetch", args: { url: s.baseUrl } },
+    { id: "c1", name: "web_fetch", args: { url: s.baseUrl, raw: true } },
     { scope, sessionId: session.id, logger: () => {} },
   );
   assert.equal(fetched.isError, false);
@@ -253,6 +253,22 @@ test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async
   const parsed = JSON.parse(links.content) as { count: number; links: Array<{ url: string }> };
   assert.ok(parsed.count >= 3);
   assert.ok(parsed.links.every((l) => l.url.startsWith(s.baseUrl)));
+});
+
+test("web_fetch 默认只回填正文，不再把整页 HTML 塞给模型", async () => {
+  const s = await getSite();
+  const registry = new ToolRegistry().register(...webTools);
+  const scope = Scope.crawler([new URL(s.baseUrl).hostname]);
+
+  const fetched = await registry.invoke(
+    { id: "c1", name: "web_fetch", args: { url: s.baseUrl } },
+    { scope, sessionId: "s", logger: () => {} },
+  );
+  const payload = JSON.parse(fetched.content) as { text?: string; html?: string; chars?: number };
+  assert.equal(typeof payload.text, "string");
+  assert.equal(payload.html, undefined, "默认不应返回 HTML");
+  assert.ok((payload.text ?? "").length > 0);
+  assert.ok(!/<(div|script|style)\b/i.test(payload.text ?? ""), "正文里不该残留标签");
 });
 
 test("extract_links 能补全相对路径并跳过 javascript: 伪协议", () => {

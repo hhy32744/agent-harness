@@ -9,7 +9,9 @@
 import { Scope } from "../scope";
 import { ToolRegistry } from "../tools/registry";
 import { fetchUrlTool } from "../tools/builtin/web";
-import { decodeEntities } from "../tools/builtin/params";
+import { extractTitle, htmlToText } from "../tools/builtin/html";
+
+export { extractTitle, htmlToText };
 
 /** web_fetch 自己的硬上限，这里保持一致 */
 const HARD_MAX_BYTES = 512 * 1024;
@@ -57,7 +59,7 @@ export async function readUrl(input: ReadInput): Promise<ReadResult> {
 
   const registry = new ToolRegistry().register(fetchUrlTool);
   const msg = await registry.invoke(
-    { id: "read-1", name: "web_fetch", args: { url: input.url, maxBytes } },
+    { id: "read-1", name: "web_fetch", args: { url: input.url, maxBytes, raw: true } },
     { scope, sessionId: "read", signal: input.signal, logger: () => {} },
   );
 
@@ -93,42 +95,6 @@ export async function readUrl(input: ReadInput): Promise<ReadResult> {
     title: extractTitle(html),
     body: input.raw ? html : htmlToText(html),
   };
-}
-
-/** 取 <title>，顺手解实体、压空白 */
-export function extractTitle(html: string): string {
-  const m = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(html);
-  if (!m) return "";
-  return decodeEntities(m[1]!)
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-/**
- * HTML → 纯文本。
- * 不做完整解析（那要引第三方库），只处理对"读网页"真正有影响的三件事：
- * 丢掉 script/style/注释、块级标签断行、解实体。
- */
-export function htmlToText(html: string): string {
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<(script|style|noscript|svg|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
-
-  const blocked = cleaned
-    .replace(
-      /<\/(p|div|section|article|aside|li|tr|h[1-6]|blockquote|pre|table|ul|ol|dl|dt|dd|header|footer|nav|figure)\s*>/gi,
-      "\n",
-    )
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(td|th)\s*>/gi, "\t")
-    .replace(/<[^>]+>/g, " ");
-
-  return decodeEntities(blocked)
-    .split("\n")
-    .map((line) => line.replace(/[ \t\u00a0]+/g, " ").trim())
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
 }
 
 export function formatRead(result: ReadResult, options: { full?: boolean } = {}): string[] {
