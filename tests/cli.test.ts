@@ -27,6 +27,7 @@ import { extractTitle, formatRead, htmlToText, readUrl } from "../src/cli/read";
 import { buildRemoteCommand, buildSshArgv, shellQuote } from "../src/cli/remote";
 import {
   createWebSearchTool,
+  mergeHits,
   hitCoverage,
   normalizeProvider,
   parseBaiduHtml,
@@ -581,7 +582,7 @@ test("搜索质量闸门：必应退化成单字词典结果时判 0，真正命
 
 test("搜索链自动路由：中文走 360，英文走必应，配了 Tavily key 则优先 Tavily", () => {
   assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["so", "bing", "baidu"]);
-  assert.deepEqual(resolveSearchChain({ query: "python asyncio tutorial" }), ["bing", "so", "duckduckgo"]);
+  assert.deepEqual(resolveSearchChain({ query: "python asyncio tutorial" }), ["bing", "so"]);
   assert.deepEqual(resolveSearchChain({ query: "张铁牛是谁", apiKey: "tvly-x" }), ["tavily", "so", "bing", "baidu"]);
   assert.deepEqual(resolveSearchChain({ query: "x", endpoint: "https://searx.test/search" }), ["custom"]);
   assert.equal(normalizeProvider("360"), "so");
@@ -589,7 +590,7 @@ test("搜索链自动路由：中文走 360，英文走必应，配了 Tavily ke
   assert.equal(normalizeProvider(undefined), "auto");
 });
 
-test("web_search 结果跑偏时自动换引擎，并把换引擎过程写进返回值", async () => {
+test("web_search 并行打多个引擎并融合结果：一家跑偏不拖累整题", async () => {
   const calls: string[] = [];
   const fakeFetch = (async (input: string | URL | Request) => {
     const url = String(input);
@@ -613,13 +614,46 @@ test("web_search 结果跑偏时自动换引擎，并把换引擎过程写进返
   );
   const payload = JSON.parse(res.content) as {
     provider: string;
+    engines?: string[];
     results: Array<{ url: string }>;
     tried?: Array<{ provider: string; reason: string }>;
   };
+
+  // 命中率最高的引擎作为 provider，但结果来自多引擎融合
   assert.equal(payload.provider, "bing");
+  assert.ok((payload.engines ?? []).includes("bing"));
   assert.equal(payload.results[0]!.url, "https://news.test/1");
-  assert.match(payload.tried?.[0]?.reason ?? "", /匹配度低/);
-  assert.equal(calls.length, 2);
+  // 并行：三家都被调用，不再"第一家失败才换下一家"
+  assert.equal(calls.length, 3);
+  assert.ok(calls.some((c) => c.includes("so.com")));
+  assert.ok(calls.some((c) => c.includes("bing.com")));
+});
+
+test("mergeHits：按相关性重排、按 URL 去重，不偏袒某一家引擎", () => {
+  const attempts = [
+    {
+      provider: "so" as const,
+      coverage: 0,
+      ms: 1,
+      hits: [
+        { title: "旅游攻略", url: "https://a.example/x", snippet: "与问题无关" },
+        { title: "张铁牛 旧闻", url: "https://c.example/1", snippet: "网友外号" },
+      ],
+    },
+    {
+      provider: "bing" as const,
+      coverage: 0,
+      ms: 1,
+      hits: [
+        { title: "张铁牛 是苹果新 CEO 的中文外号", url: "https://c.example/1", snippet: "John Ternus" },
+        { title: "张铁牛 资料", url: "https://b.example/y", snippet: "John Ternus 资料" },
+      ],
+    },
+  ];
+  const merged = mergeHits(attempts, "张铁牛是谁", 2);
+  assert.equal(merged[0]!.title, "张铁牛 是苹果新 CEO 的中文外号", "覆盖率高的条目应排最前");
+  assert.equal(new Set(merged.map((m) => m.url)).size, merged.length, "同一 URL 只保留一条");
+  assert.ok(merged.every((m) => m.url !== "https://a.example/x"));
 });
 
 test("web_search 支持强制指定 provider，不会偷偷换引擎", async () => {

@@ -21,6 +21,8 @@ export interface BenchPromptOptions {
 }
 
 export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
+  // 题库以"最近新闻/网络梗"为主，模型必须知道今天几号，否则"最新"无从判断
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
   const toolLines = opts.tools.length
     ? opts.tools.map((t) => `- ${t.name}：${t.description}`).join("\n")
     : "- （当前没有可用工具，只能直接作答）";
@@ -53,6 +55,13 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
       : "- 图片没有随消息发送：先用 fetch_to_file 下载，但你读不出像素内容，不要编造图中细节。",
     "- 如果你实际看不到图片内容，直接说明，不要假装看过；基于能确认的信息作答。",
     "",
+    "## 搜索技巧（题库以最近新闻、网络梗为主）",
+    `- 今天是 ${today}（北京时间）。问「最新/最近/截至某日」时，以这一天为基准。`,
+    "- query 用 2~6 个关键词，不要整句照搬；人名、机构名、作品名要写全。",
+    "- 追新闻时把时间锚写进 query（例如「2026年12月」「最新通报」），并优先看摘要里带日期的结果。",
+    "- 默认会并行查多个引擎并按相关性融合，摘要通常已经够用；不够再 web_fetch 一个页面。",
+    "- 同一个关键词反复搜不到就换角度（换机构名/英文名/事件别称），不要原样重试。",
+    "",
     "## 工作方式",
     "1. 先判断这题要的是「一个答案」还是「答案 + 文件」。要求写文件时，必须真的写进工作目录，不要只在答复里贴内容。",
     "2. **能直接答就直接答**：题面、图片或常识已经够用时，不要搜索、不要核实，立刻作答。",
@@ -65,6 +74,7 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     "## 最终答复",
     "- 最终答复会被直接当作本题的 answer 提交：直接、完整、可核对，不要写“我将要……”“让我先……”这类过程话。",
     "- **永远不要返回空答复**：即使没查到确切信息，也要给出目前最可能的结果，并注明不确定的地方。",
+    "- 题目主体有歧义时（同一说法有多位提出者、多个版本），**先给媒体点名最多/最主流那位对应的答案**，再用一句话补其它版本；不要用「无法确定/未披露」代替答案。",
     "- 不要出现工具名、绝对路径、凭据或带签名的链接。",
     "- 有产物文件时，用一句话说明文件路径和里面有什么。",
     "- 不要输出任何结果标记或 JSON 包装，外层程序负责提交格式。",

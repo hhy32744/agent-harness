@@ -60,8 +60,10 @@ export interface WebSearchOptions {
   userAgent?: string;
   /** 自定义解析器：换搜索引擎时只换这一层 */
   parse?: (html: string, limit: number) => SearchHit[];
-  /** 质量闸门阈值（0~1），低于它就换下一个引擎；默认 0.35 */
+  /** 质量闸门阈值（0~1）；默认 0.35 */
   minCoverage?: number;
+  /** 单个搜索后端的超时（毫秒）。多个后端并行跑，总耗时≈最慢的那个。默认 8000 */
+  timeoutMs?: number;
 }
 
 /** Tavily 响应：{results:[{title,url,content,...}]}；把 content 当摘要 */
@@ -503,12 +505,160 @@ export function resolveSearchChain(input: {
   const provider = input.provider ?? "auto";
   if (provider !== "auto") return [provider];
   const zh: SearchProvider[] = ["so", "bing", "baidu"];
-  const en: SearchProvider[] = ["bing", "so", "duckduckgo"];
+  // DuckDuckGo 在评测网络里长期不可达（每次都挂到超时），自动链里不再带它；
+  // 需要时仍可显式 provider=duckduckgo 指定。
+  const en: SearchProvider[] = ["bing", "so"];
   const chain = hasCjk(input.query) ? zh : en;
   return input.apiKey ? ["tavily", ...chain] : chain;
 }
 
+
+// ============ 并行执行与结果融合 ============
+
+export interface SearchAttempt {
+  provider: SearchProvider;
+  hits: SearchHit[];
+  coverage: number;
+  ms: number;
+  /** 失败原因；成功时为空 */
+  reason?: string;
+}
+
+export interface AttemptInput {
+  name: SearchProvider;
+  query: string;
+  limit: number;
+  timeoutMs: number;
+  fetchImpl: typeof fetch;
+  userAgent: string;
+  endpoint?: string;
+  apiKey?: string;
+  parse?: (html: string, limit: number) => SearchHit[];
+  signal?: AbortSignal;
+}
+
+/**
+ * 只跑一个后端，永不抛错：失败也返回带 reason 的空结果。
+ * 这样 Promise.all 不会被任何一个引擎拖垮，也不会因为一个超时丢掉别家的结果。
+ */
+export async function attemptProvider(input: AttemptInput): Promise<SearchAttempt> {
+  const started = Date.now();
+  const plan = planFor(input.name, {
+    endpoint: input.endpoint,
+    apiKey: input.apiKey,
+    userAgent: input.userAgent,
+    parse: input.parse,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`搜索超时 ${input.timeoutMs}ms`)), input.timeoutMs);
+  const onOuterAbort = () => controller.abort(input.signal?.reason);
+  input.signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+  try {
+    const resp =
+      input.name === "tavily"
+        ? await input.fetchImpl(plan.endpoint, {
+            method: "POST",
+            headers: plan.headers,
+            body: JSON.stringify({ api_key: input.apiKey, query: input.query, max_results: input.limit, search_depth: "basic" }),
+            signal: controller.signal,
+            redirect: "follow",
+          })
+        : await input.fetchImpl(plan.url(input.query), {
+            method: "GET",
+            headers: plan.headers,
+            signal: controller.signal,
+            redirect: "follow",
+          });
+
+    if (!resp.ok) {
+      return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `HTTP ${resp.status} ${resp.statusText}`.trim() };
+    }
+
+    const body = await resp.text();
+    if (plan.blockedBy?.test(body.slice(0, 20000))) {
+      return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "被反爬拦截（验证页）" };
+    }
+
+    let hits: SearchHit[];
+    if (input.name === "tavily") {
+      try {
+        hits = parseTavilyJson(JSON.parse(body), input.limit).slice(0, input.limit);
+      } catch {
+        return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
+      }
+    } else {
+      const parser = plan.parse;
+      if (!parser) return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "缺少 HTML 解析器" };
+      hits = parser(body, input.limit).slice(0, input.limit);
+    }
+
+    if (hits.length === 0) {
+      return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "没解析出结果（页面改版或被拦截）" };
+    }
+    return { provider: input.name, hits, coverage: hitCoverage(input.query, hits), ms: Date.now() - started };
+  } catch (err) {
+    return {
+      provider: input.name,
+      hits: [],
+      coverage: 0,
+      ms: Date.now() - started,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+/**
+ * 多引擎结果融合。
+ *
+ * 只用一个引擎的问题不是"少"，而是"偏"：同一 query 在 360 和必应可能一家命中、
+ * 一家全是词典废页。并行拿到的结果按**与查询的字符覆盖率**重排、按 URL 去重，
+ * 让模型看到的前几条尽量是真相关页，而不是某个引擎的排序偏好。
+ */
+export function mergeHits(attempts: ReadonlyArray<SearchAttempt>, query: string, limit: number): SearchHit[] {
+  // 同一 URL 在多家引擎都会出现，但摘要质量不同：保留"更相关、摘要更完整"的那条，
+  // 而不是谁先到谁赢（先到的往往是被降级的引擎）。
+  const byKey = new Map<string, { hit: SearchHit; score: number; rank: number; order: number }>();
+
+  attempts.forEach((attempt, order) => {
+    attempt.hits.forEach((hit, rank) => {
+      const key = normalizeUrlKey(hit.url);
+      if (!key) return;
+      const score = hitCoverage(query, [hit]);
+      const existing = byKey.get(key);
+      if (
+        existing &&
+        (score < existing.score ||
+          (Math.abs(score - existing.score) < 1e-9 && hit.snippet.length <= existing.hit.snippet.length))
+      ) {
+        return;
+      }
+      byKey.set(key, { hit, score, rank, order });
+    });
+  });
+
+  const scored = [...byKey.values()];
+  scored.sort((a, b) => b.score - a.score || a.rank - b.rank || a.order - b.order);
+  return scored.slice(0, limit).map((s) => s.hit);
+}
+
+function normalizeUrlKey(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    const path = u.pathname.replace(/\/+$/, "") || "/";
+    return `${u.hostname.toLowerCase()}${path}${u.search}`;
+  } catch {
+    return undefined;
+  }
+}
+
 // ============ 工具 ============
+
 
 /** 进程内搜索缓存：同一 query 秒回，既省钱又能让 TUI 展示"缓存命中" */
 const CACHE = new Map<string, { at: number; value: string }>();
@@ -534,8 +684,8 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
     name: "web_search",
     description:
       "用关键词搜索网页，返回 JSON：{query,provider,count,results:[{title,url,snippet}],lowConfidence?}。" +
-      "默认按语种自动选引擎（中文走 360，英文走必应）并在结果跑偏时自动换引擎；" +
-      "可选 provider 强制指定：auto/so(360)/bing/baidu/duckduckgo。中文长尾、网络梗、地方新闻优先 so 或 baidu。" +
+      "默认并行查询多个引擎（中文 so/bing/baidu，英文 bing/so/duckduckgo）并按相关性融合、去重，" +
+      "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
       "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
     parameters: {
       type: "object",
@@ -575,95 +725,50 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         };
       }
 
-      const failures: Array<{ provider: string; reason: string }> = [];
-      let best: { plan: ProviderPlan; hits: SearchHit[]; coverage: number } | undefined;
+      const timeoutMs = options.timeoutMs ?? 6000;
+      // 并行打三个引擎：总耗时≈最慢的一个，而不是三家相加；
+      // 结果按相关性融合，避免"第一个引擎跑偏就整题跟着跑偏"。
+      const outcomes = await Promise.all(
+        chain.map((name) =>
+          attemptProvider({
+            name,
+            query,
+            limit,
+            timeoutMs,
+            fetchImpl,
+            userAgent,
+            endpoint,
+            apiKey,
+            parse: options.parse,
+            signal: ctx.signal,
+          }),
+        ),
+      );
 
-      for (const name of chain) {
-        if (name === "tavily" && !apiKey) {
-          failures.push({ provider: name, reason: "缺少 RUOXI_TAVILY_KEY" });
+      const usable = outcomes.filter((o) => o.hits.length > 0);
+      const bestSingle = usable.length > 0 ? usable.reduce((a, b) => (b.coverage > a.coverage ? b : a)) : undefined;
+      const merged = bestSingle ? mergeHits(usable, query, limit) : [];
+      const coverage = bestSingle ? hitCoverage(query, merged) : 0;
+
+      const failures: Array<{ provider: string; reason: string }> = [];
+      for (const outcome of outcomes) {
+        if (outcome.hits.length === 0) {
+          failures.push({ provider: outcome.provider, reason: outcome.reason ?? "无结果" });
           continue;
         }
-        const plan = planFor(name, { endpoint, apiKey, userAgent, parse: options.parse });
-        const attemptAt = Date.now();
-        try {
-          const resp =
-            name === "tavily"
-              ? await fetchImpl(plan.endpoint, {
-                  method: "POST",
-                  headers: plan.headers,
-                  body: JSON.stringify({ api_key: apiKey, query, max_results: limit, search_depth: "basic" }),
-                  signal: ctx.signal,
-                  redirect: "follow",
-                })
-              : await fetchImpl(plan.url(query), {
-                  method: "GET",
-                  headers: plan.headers,
-                  signal: ctx.signal,
-                  redirect: "follow",
-                });
-
-          if (!resp.ok) {
-            const reason = `HTTP ${resp.status} ${resp.statusText}`.trim();
-            failures.push({ provider: name, reason });
-            ctx.logger("search.provider", { provider: name, ok: false, reason, ms: Date.now() - attemptAt });
-            continue;
-          }
-
-          const body = await resp.text();
-          if (plan.blockedBy?.test(body.slice(0, 20000))) {
-            failures.push({ provider: name, reason: "被反爬拦截（验证页）" });
-            ctx.logger("search.provider", { provider: name, ok: false, reason: "blocked", ms: Date.now() - attemptAt });
-            continue;
-          }
-
-          let hits: SearchHit[];
-          if (name === "tavily") {
-            let json: unknown;
-            try {
-              json = JSON.parse(body);
-            } catch {
-              failures.push({ provider: name, reason: "返回的不是合法 JSON" });
-              continue;
-            }
-            hits = parseTavilyJson(json, limit).slice(0, limit);
-          } else {
-            const parser = plan.parse;
-            if (!parser) {
-              failures.push({ provider: name, reason: "缺少 HTML 解析器" });
-              continue;
-            }
-            hits = parser(body, limit).slice(0, limit);
-          }
-
-          if (hits.length === 0) {
-            failures.push({ provider: name, reason: "没解析出结果（页面改版或被拦截）" });
-            ctx.logger("search.provider", { provider: name, ok: false, reason: "empty", ms: Date.now() - attemptAt });
-            continue;
-          }
-
-          const coverage = hitCoverage(query, hits);
-          ctx.logger("search.provider", {
-            provider: name,
-            ok: true,
-            count: hits.length,
-            coverage: Number(coverage.toFixed(2)),
-            ms: Date.now() - attemptAt,
-          });
-
-          if (!best || coverage > best.coverage) best = { plan, hits, coverage };
-
-          // 命中率达标就收工；不达标就继续换引擎，但已保留当前最优结果
-          if (!isLowQuality(query, hits, minCoverage)) break;
-          failures.push({ provider: name, reason: `结果匹配度低（${Math.round(coverage * 100)}%）` });
-          ctx.logger("search.fallback", { from: name, reason: "low-coverage", coverage: Number(coverage.toFixed(2)) });
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          failures.push({ provider: name, reason });
-          ctx.logger("search.provider", { provider: name, ok: false, reason, ms: Date.now() - attemptAt });
+        if (outcome.provider !== bestSingle?.provider && outcome.coverage < minCoverage) {
+          failures.push({ provider: outcome.provider, reason: `结果匹配度低（${Math.round(outcome.coverage * 100)}%）` });
         }
+        ctx.logger("search.provider", {
+          provider: outcome.provider,
+          ok: true,
+          count: outcome.hits.length,
+          coverage: Number(outcome.coverage.toFixed(2)),
+          ms: outcome.ms,
+        });
       }
 
-      if (!best) {
+      if (!bestSingle) {
         ctx.logger("search.done", { query, count: 0, tried: failures.length });
         return {
           content: JSON.stringify({
@@ -675,35 +780,42 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             note:
               "所有搜索后端都没拿到结果：" +
               failures.map((f) => `${f.provider}=${f.reason}`).join("；") +
-              "。可稍后重试、换个关键词，或用 RUOXI_SEARCH_PROVIDER 指定其它后端。",
+              "。可稍后重试、换个关键词，或指定 provider=baidu 再试一次。",
           }),
           isError: true,
         };
       }
 
-      const low = isLowQuality(query, best.hits, minCoverage);
+      ctx.logger("search.merge", {
+        query,
+        engines: usable.map((u) => u.provider),
+        count: merged.length,
+        coverage: Number(coverage.toFixed(2)),
+      });
+
+      const low = isLowQuality(query, merged, minCoverage);
       const payload: Record<string, unknown> = {
         query,
-        provider: best.plan.provider,
-        endpoint: best.plan.endpoint,
-        count: best.hits.length,
-        coverage: Number(best.coverage.toFixed(2)),
-        results: best.hits,
+        provider: bestSingle.provider,
+        engines: usable.map((u) => u.provider),
+        count: merged.length,
+        coverage: Number(coverage.toFixed(2)),
+        results: merged,
       };
       if (failures.length > 0) payload.tried = failures;
       if (low) {
         payload.lowConfidence = true;
         payload.note =
-          `结果与关键词匹配度只有 ${Math.round(best.coverage * 100)}%，可能不是你要找的。` +
+          `结果与关键词匹配度只有 ${Math.round(coverage * 100)}%，可能不是你要找的。` +
           "建议换更具体的关键词（保留完整人名/机构名），或指定 provider=baidu 再试一次；" +
           "拿到结果后务必用 web_fetch 打开原文核对，不要仅凭标题下结论。";
       }
 
       ctx.logger("search.done", {
         query,
-        provider: best.plan.provider,
-        count: best.hits.length,
-        coverage: Number(best.coverage.toFixed(2)),
+        provider: bestSingle.provider,
+        count: merged.length,
+        coverage: Number(coverage.toFixed(2)),
         low,
         ms: Date.now() - started,
       });

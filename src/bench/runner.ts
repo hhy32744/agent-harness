@@ -36,7 +36,7 @@ const DEFAULTS = {
   maxTurns: 8,
   maxToolCalls: 14,
   maxOutputChars: 12000,
-  toolTimeoutMs: 30000,
+  toolTimeoutMs: 15000,
   /**
    * 单题总预算。平台 websearch-bench 的 task_timeout 是 180s，
    * 这里必须更短：宁可主动收尾并输出结果块，也不要被 Runner 杀掉 ——
