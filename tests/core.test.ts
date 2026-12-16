@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { OpenAICompatibleClient, Scope, ScriptedLLM, Session, ToolRegistry, runAgent, runAgentLoop, say, webTools } from "../src";
+import { OpenAICompatibleClient, Scope, ScriptedLLM, Session, ToolRegistry, fetchUrlTool, runAgent, runAgentLoop, say, webTools } from "../src";
 import type { ChatRequest, LLMClient, ToolDefinition } from "../src";
 import { startMockSite, type MockSite } from "../examples/mock-site";
 
@@ -228,6 +228,28 @@ test("web_fetch 拒绝白名单外主机，且不出网", async () => {
 
   assert.equal(msg.isError, true);
   assert.match(msg.content, /不在抓取白名单/);
+});
+
+test("web_fetch 用上下文里的 fetch：评测环境靠它走平台代理，直连会被判无法验证 HTTPS", async () => {
+  const scope = new Scope({ allowedTools: ["web_fetch"] });
+  const seen: string[] = [];
+  const stub = (async (url: string) => {
+    seen.push(String(url));
+    return {
+      ok: true,
+      status: 200,
+      url: String(url),
+      headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+      arrayBuffer: async () => Buffer.from("<html><body><p>proxied-hello</p></body></html>"),
+    } as unknown as Response;
+  }) as unknown as typeof fetch;
+
+  const msg = await fetchUrlTool.run(
+    { url: "https://example.com/" },
+    { scope, sessionId: "s", logger: () => {}, fetch: stub },
+  );
+  assert.deepEqual(seen, ["https://example.com/"]);
+  assert.match(msg.content, /proxied-hello/);
 });
 
 test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async () => {

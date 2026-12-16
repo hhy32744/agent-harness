@@ -48,10 +48,10 @@ export async function main(argv: readonly string[], options: CliOptions = {}): P
     command = parseArgv(argv);
   } catch (err) {
     if (err instanceof UsageError) {
-      io.err(`ruoxi: ${err.message}`);
+      io.err(`lingming: ${err.message}`);
       if (err.hint) io.err(`提示：${err.hint}`);
       io.err("");
-      io.err("运行 ruoxi help 查看用法");
+      io.err("运行 lingming help 查看用法");
       return EXIT_USAGE;
     }
     throw err;
@@ -63,7 +63,7 @@ export async function main(argv: readonly string[], options: CliOptions = {}): P
       return EXIT_OK;
 
     case "version":
-      io.out(`ruoxi ${version()}`);
+      io.out(`lingming ${version()}`);
       return EXIT_OK;
 
     case "doctor":
@@ -107,18 +107,18 @@ function assemble(options: RunOptions, env: NodeJS.ProcessEnv, io: CliIO): Assem
     return { config, tools: createTools(config), scope: createScope(config), llm: createLLM(config) };
   } catch (err) {
     if (err instanceof MissingApiKeyError) {
-      io.err(`ruoxi: ${err.message}`);
-      io.err("提示：先跑 ruoxi doctor 看环境，或 export RUOXI_API_KEY=sk-...（也可用 DASHSCOPE_API_KEY）");
+      io.err(`lingming: ${err.message}`);
+      io.err("提示：先跑 lingming doctor 看环境，或 export LINGMING_API_KEY=sk-...（也可用 DASHSCOPE_API_KEY）");
       return EXIT_USAGE;
     }
-    io.err(`ruoxi: 配置有误：${err instanceof Error ? err.message : String(err)}`);
+    io.err(`lingming: 配置有误：${err instanceof Error ? err.message : String(err)}`);
     return EXIT_USAGE;
   }
 }
 
 function describeTarget(config: CliConfig): string {
   const hosts = config.hosts.length > 0 ? config.hosts.join(",") : "未限制";
-  return `ruoxi ${version()} | model=${config.model} | endpoint=${config.baseUrl} | 主机=${hosts} | 工具=${config.tools.length}`;
+  return `lingming ${version()} | model=${config.model} | endpoint=${config.baseUrl} | 主机=${hosts} | 工具=${config.tools.length}`;
 }
 
 async function runChatCommand(options: RunOptions, env: NodeJS.ProcessEnv, io: CliIO): Promise<number> {
@@ -139,7 +139,7 @@ async function runChatCommand(options: RunOptions, env: NodeJS.ProcessEnv, io: C
       role: ready.config.role,
       io: chatIO,
       verbose: !options.quiet,
-      name: "ruoxi",
+      name: "lingming",
       extraRules: ready.config.preset?.extraRules,
     });
   } finally {
@@ -162,7 +162,7 @@ async function runTuiCommand(options: RunOptions, env: NodeJS.ProcessEnv, io: Cl
       role: ready.config.role,
       extraRules: ready.config.preset?.extraRules,
       presetManager: loadPresetManager(env),
-      name: "ruoxi",
+      name: "lingming",
       version: cliVersion(),
       io: tuiIO,
     });
@@ -189,7 +189,7 @@ async function runPromptCommand(
     extraRules: ready.config.preset?.extraRules,
     io: { print: (line?: string) => io.out(line) },
     verbose: !options.quiet && !options.json,
-    name: "ruoxi",
+    name: "lingming",
   });
 
   if (options.json) {
@@ -226,7 +226,7 @@ async function runBenchCommand(
       log: (line) => io.err(line),
     });
   } catch (err) {
-    io.err(`ruoxi: 评测任务异常：${describeError(err)}`);
+    io.err(`lingming: 评测任务异常：${describeError(err)}`);
     return EXIT_FAIL;
   }
 
@@ -244,7 +244,7 @@ async function runBenchCommand(
 }
 
 /**
- * `ruoxi read` 不装配 LLM —— 网络读取是内核能力，跟有没有 key 无关。
+ * `lingming read` 不装配 LLM —— 网络读取是内核能力，跟有没有 key 无关。
  * 主机白名单仍走同一份配置，所以 --allow-host 在这里和 agent 里含义一致。
  */
 async function runReadCommand(
@@ -309,7 +309,7 @@ async function runRemoteCommand(
       },
     );
   } catch (err) {
-    io.err(`ruoxi: ${err instanceof Error ? err.message : String(err)}`);
+    io.err(`lingming: ${err instanceof Error ? err.message : String(err)}`);
     return EXIT_USAGE;
   }
 
@@ -322,8 +322,8 @@ async function runRemoteCommand(
     const { code } = await runSsh(buildSshArgv(command.host, remoteCommand, { interactive: !command.prompt }));
     return code;
   } catch (err) {
-    io.err(`ruoxi: ${err instanceof Error ? err.message : String(err)}`);
-    io.err("提示：ruoxi doctor 会列出 ~/.ssh/config 里可用的 Host 别名");
+    io.err(`lingming: ${err instanceof Error ? err.message : String(err)}`);
+    io.err("提示：lingming doctor 会列出 ~/.ssh/config 里可用的 Host 别名");
     return EXIT_FAIL;
   }
 }

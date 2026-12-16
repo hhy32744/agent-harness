@@ -42,7 +42,9 @@ export const fetchUrlTool: ToolDefinition = {
 
     const limit = Math.min(num(input, "maxBytes", MAX_BYTES), MAX_BYTES);
     const started = Date.now();
-    const resp = await fetch(rawUrl, {
+    // 必须用上下文里的 fetch：评测环境里它走平台代理，直连会被判「无法验证 HTTPS 连接」
+    const doFetch = ctx.fetch ?? fetch;
+    const resp = await doFetch(rawUrl, {
       headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
       signal: ctx.signal,
       redirect: "follow",
@@ -178,7 +180,7 @@ export const extractImagesTool: ToolDefinition = {
   parameters: {
     type: "object",
     properties: {
-      url: { type: "string", description: "要提取图片的网页地址，例如 https://zh.moegirl.org.cn/ChatGPT" },
+      url: { type: "string", description: "要提取图片的网页地址，例如 https://example.com/gallery" },
       limit: { type: "number", description: "最多返回多少张图，默认 20，最大 50" },
     },
     required: ["url"],
@@ -191,7 +193,9 @@ export const extractImagesTool: ToolDefinition = {
 
     const limit = Math.min(num(input, "limit", 20), 50);
     const started = Date.now();
-    const resp = await fetch(rawUrl, {
+    // 必须用上下文里的 fetch：评测环境里它走平台代理，直连会被判「无法验证 HTTPS 连接」
+    const doFetch = ctx.fetch ?? fetch;
+    const resp = await doFetch(rawUrl, {
       headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
       signal: ctx.signal,
       redirect: "follow",
@@ -259,11 +263,11 @@ function toAbsolute(src: string, base: URL): string | undefined {
   try {
     const u = new URL(src, base);
     if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
-    // 萌娘百科 Storage 服务在 path 上带 `!/fw/N` 缩放后缀；去掉它拿原图直链，
-    // 让用户打开链接就直接看到清晰大图，而不是小缩略图。
-    if (u.hostname.endsWith(".moegirl.org.cn") || u.hostname.includes("storage.moegirl")) {
-      const cleaned = u.pathname.replace(/!\/fw\/\d+$/, "").replace(/!\/.*$/, "");
-      u.pathname = cleaned;
+    // 图片 CDN 普遍把缩放/裁剪参数拼在路径上（`!/fw/240`、`!cover` 等），
+    // 这类后缀只影响尺寸，去掉后拿到的才是原图。按路径形态判断，不绑定具体站点。
+    const bang = u.pathname.indexOf("!");
+    if (bang > 0) {
+      u.pathname = u.pathname.slice(0, bang);
       u.search = "";
     }
     return u.toString();

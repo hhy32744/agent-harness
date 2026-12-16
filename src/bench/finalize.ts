@@ -22,7 +22,9 @@ export interface FinalizeOptions {
 
 const DEFAULT_INSTRUCTION =
   "轮次预算即将用尽。现在停止检索和抓取，不要再调用任何工具；" +
-  "直接用你已经掌握的信息回答最初的问题：先给结论，再给必要的依据与不确定之处。";
+  "直接用你已经掌握的信息回答最初的问题：先给结论，再给必要的依据与不确定之处。" +
+  "如果某个确切数字没查到，就给出最接近、最相关的数字并说明它的口径（例如把研发开支当作与'开支'最接近的项），" +
+  "绝不允许返回空答复或只写'无法确定'。";
 
 export class FinalizeLLM implements LLMClient {
   readonly name: string;

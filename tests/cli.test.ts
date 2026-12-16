@@ -3,7 +3,7 @@
  *
  * 覆盖四类：
  *   1) 参数解析（纯函数，最容易写错也最容易测）
- *   2) 配置优先级（命令行 > RUOXI_* > DEEPSEEK_* > 默认）
+ *   2) 配置优先级（命令行 > LINGMING_* > DEEPSEEK_* > 默认）
  *   3) 交互会话的上下文保持（这是"聊天"能不能用的唯一关键点）
  *   4) doctor / remote 的判定与命令拼装
  */
@@ -32,11 +32,13 @@ import {
   normalizeProvider,
   parseBaiduHtml,
   parseDuckDuckGoHtml,
+  parseQkHtml,
   parseSearchHtml,
   parseSoHtml,
   resolveSearchChain,
 } from "../src/tools/builtin/websearch";
 import { createToolset } from "../src/tools/toolset";
+import { hasProxyEnv, proxyFetch, resetProxyFetch } from "../src/net/proxy";
 
 // ===== 参数解析 =====
 
@@ -86,7 +88,7 @@ test("--allow-host 支持 URL、通配符与去重", () => {
   assert.deepEqual(parseHosts(undefined), []);
 });
 
-// ===== 网络读取（ruoxi read）=====
+// ===== 网络读取（lingming read）=====
 
 test("read 子命令解析 URL 与三个开关", () => {
   const cmd = parseArgv(["read", "https://example.com/", "--raw", "--full", "--max-bytes", "2048"]);
@@ -181,10 +183,10 @@ test("formatRead 默认截断正文，--full 时给全部", () => {
 
 // ===== 配置优先级 =====
 
-test("配置优先级：命令行 > RUOXI_* > DEEPSEEK_* > 默认", () => {
-  const env = { RUOXI_API_KEY: "k-ruoxi", DEEPSEEK_API_KEY: "k-ds", DEEPSEEK_MODEL: "deepseek-reasoner", RUOXI_MODE: "" };
+test("配置优先级：命令行 > LINGMING_* > DEEPSEEK_* > 默认", () => {
+  const env = { LINGMING_API_KEY: "k-lingming", DEEPSEEK_API_KEY: "k-ds", DEEPSEEK_MODEL: "deepseek-reasoner", LINGMING_MODE: "" };
   const config = resolveConfig({ hosts: [], json: false, quiet: false }, env);
-  assert.equal(config.apiKey, "k-ruoxi");
+  assert.equal(config.apiKey, "k-lingming");
   assert.equal(config.model, "deepseek-reasoner");
   assert.equal(config.baseUrl, "https://api.deepseek.com");
   assert.deepEqual(config.tools, ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"]);
@@ -220,12 +222,12 @@ test("多个密钥并存时 DASHSCOPE 兜底，不抢已有 provider 的默认�
   assert.equal(withDeepseek.baseUrl, "https://api.deepseek.com");
   assert.equal(withDeepseek.model, "deepseek-chat");
 
-  const withRuoxi = resolveConfig(
+  const withLingming = resolveConfig(
     { hosts: [], json: false, quiet: false },
-    { DASHSCOPE_API_KEY: "sk-dash", RUOXI_API_KEY: "sk-ruoxi" },
+    { DASHSCOPE_API_KEY: "sk-dash", LINGMING_API_KEY: "sk-lingming" },
   );
-  assert.equal(withRuoxi.apiKey, "sk-ruoxi");
-  assert.equal(withRuoxi.model, "deepseek-chat");
+  assert.equal(withLingming.apiKey, "sk-lingming");
+  assert.equal(withLingming.model, "deepseek-chat");
 });
 
 // ===== 交互会话 =====
@@ -352,7 +354,7 @@ const okFetch = (async (input: RequestInfo | URL) => {
 }) as typeof fetch;
 
 test("doctor：没有密钥时只警告，不判定失败", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "lingming-doctor-"));
   const report = await runDoctor({ env: {}, cwd, fetchImpl: okFetch, sshConfigPath: join(cwd, "no-config") });
 
   const key = report.checks.find((c) => c.name === "模型密钥");
@@ -362,12 +364,12 @@ test("doctor：没有密钥时只警告，不判定失败", async () => {
 });
 
 test("doctor：有密钥且端点可用时全部通过，能报出模型数量", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "lingming-doctor-"));
   const cfg = join(cwd, "config");
   await writeFile(cfg, "Host 4090\n  HostName 10.0.0.2\nHost node03 *.wild\n", "utf8");
 
   const report = await runDoctor({
-    env: { RUOXI_API_KEY: "sk-1234567890abcdef" },
+    env: { LINGMING_API_KEY: "sk-1234567890abcdef" },
     cwd,
     fetchImpl: okFetch,
     sshConfigPath: cfg,
@@ -384,11 +386,11 @@ test("doctor：有密钥且端点可用时全部通过，能报出模型数量",
 });
 
 test("doctor：密钥被拒绝判为失败，退出码非 0", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "ruoxi-doctor-"));
+  const cwd = await mkdtemp(join(tmpdir(), "lingming-doctor-"));
   const deny = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
 
   const report = await runDoctor({
-    env: { RUOXI_API_KEY: "sk-bad-key-000000" },
+    env: { LINGMING_API_KEY: "sk-bad-key-000000" },
     cwd,
     fetchImpl: deny,
     sshConfigPath: join(cwd, "none"),
@@ -420,12 +422,12 @@ test("远端命令按参数整体引用，不会把任务文本拆成 shell 命�
 
   const cmd = buildRemoteCommand(
     { kind: "prompt", task: "查看 GPU 状态; rm -rf /" },
-    { bin: "ruoxi", hosts: ["node03"], maxTurns: 3 },
+    { bin: "lingming", hosts: ["node03"], maxTurns: 3 },
   );
-  assert.equal(cmd, `ruoxi prompt '查看 GPU 状态; rm -rf /' --allow-host node03 --max-turns 3`);
+  assert.equal(cmd, `lingming prompt '查看 GPU 状态; rm -rf /' --allow-host node03 --max-turns 3`);
 
-  assert.deepEqual(buildSshArgv("4090", "ruoxi", { interactive: true }), ["ssh", "-t", "--", "4090", "ruoxi"]);
-  assert.deepEqual(buildSshArgv("4090", "ruoxi prompt hi"), ["ssh", "--", "4090", "ruoxi prompt hi"]);
+  assert.deepEqual(buildSshArgv("4090", "lingming", { interactive: true }), ["ssh", "-t", "--", "4090", "lingming"]);
+  assert.deepEqual(buildSshArgv("4090", "lingming prompt hi"), ["ssh", "--", "4090", "lingming prompt hi"]);
 });
 
 // ===== 主入口分派 =====
@@ -434,7 +436,7 @@ test("main：help 返回 0；缺密钥的 prompt 返回 2 并给出提示", asyn
   const helpOut: string[] = [];
   const helpCode = await main(["help"], { env: {}, io: { out: (l = "") => helpOut.push(l), err: () => {} } });
   assert.equal(helpCode, 0);
-  assert.match(helpOut.join("\n"), /ruoxi prompt/);
+  assert.match(helpOut.join("\n"), /lingming prompt/);
 
   const errOut: string[] = [];
   const code = await main(["prompt", "随便跑个任务"], {
@@ -568,6 +570,34 @@ test("web_search 解析百度：取 mu 属性里的真实地址", () => {
   assert.equal(hits[1]!.snippet, "爆料者是剧组美工张铁牛");
 });
 
+test("web_search 解析神马/夸克：同一套 qk 模板，取块内外链并跳过站内链接", () => {
+  const html = `
+<div class="sc sc_structure_template_normal" data-sc="{&quot;ads&quot;:0}">
+  <div class="qk-card">
+    <div class="qk-title"><div class="qk-title-content">
+      <a href="https://www.vnet.com/xshow/1212/89984.htm" class="qk-link-wrapper">
+        <div class="qk-title-text-wrapper"><div class="qk-title-text qk-font-bold">MiniMax <em>上市开支</em>披露-世纪互联</div></div>
+      </a>
+    </div></div>
+    <div class="summary-section">
+      <a href="https://www.vnet.com/xshow/1212/89984.htm" class="qk-link-wrapper">
+        <div class="qk-paragraph"><div class="qk-paragraph-content"><div class="qk-paragraph-value">
+          <div class="qk-paragraph-text">招股书显示，上市开支约 <em>2.5</em> 亿美元。</div>
+        </div></div></div>
+      </a>
+    </div>
+  </div>
+</div>
+<div class="sc sc_structure_template_normal">
+  <div class="qk-title-content"><a href="https://m.sm.cn/s?q=x" class="qk-link-wrapper"><div class="qk-title-text">站内链接应被跳过</div></a></div>
+</div>`;
+  const hits = parseQkHtml(html, 5);
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0]!.url, "https://www.vnet.com/xshow/1212/89984.htm");
+  assert.match(hits[0]!.title, /MiniMax 上市开支披露/);
+  assert.match(hits[0]!.snippet, /2\.5 亿美元/);
+});
+
 test("搜索质量闸门：必应退化成单字词典结果时判 0，真正命中实体时判高分", () => {
   const junk = [{ title: "张（汉语汉字）_百度百科", url: "https://baike.baidu.com/item/张", snippet: "张为形声字，从弓、长声" }];
   const good = [
@@ -580,12 +610,30 @@ test("搜索质量闸门：必应退化成单字词典结果时判 0，真正命
   ]) > 0.5);
 });
 
-test("搜索链自动路由：中文走 360，英文走必应，配了 Tavily key 则优先 Tavily", () => {
-  assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["so", "bing", "baidu"]);
+test("代理：认 HTTPS_PROXY/HTTP_PROXY 的大小写两种写法，没配时原样复用全局 fetch", () => {
+  assert.equal(hasProxyEnv({}), false);
+  assert.equal(hasProxyEnv({ HTTPS_PROXY: "http://127.0.0.1:1" }), true);
+  assert.equal(hasProxyEnv({ http_proxy: "http://127.0.0.1:1" }), true);
+  assert.equal(hasProxyEnv({ ALL_PROXY: "socks5://127.0.0.1:1" }), true);
+  // 没有代理变量时必须与引入本模块前完全一致：直接返回全局 fetch，不做任何包装
+  resetProxyFetch();
+  assert.equal(proxyFetch({}), fetch);
+});
+
+test("搜索链自动路由：中文走 360/神马/夸克，英文走必应，配了 Tavily key 则优先 Tavily", () => {
+  assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["so", "quark", "bing", "baidu"]);
   assert.deepEqual(resolveSearchChain({ query: "python asyncio tutorial" }), ["bing", "so"]);
-  assert.deepEqual(resolveSearchChain({ query: "张铁牛是谁", apiKey: "tvly-x" }), ["tavily", "so", "bing", "baidu"]);
+  assert.deepEqual(resolveSearchChain({ query: "张铁牛是谁", apiKey: "tvly-x" }), [
+    "tavily",
+    "so",
+    "quark",
+    "bing",
+    "baidu",
+  ]);
   assert.deepEqual(resolveSearchChain({ query: "x", endpoint: "https://searx.test/search" }), ["custom"]);
   assert.equal(normalizeProvider("360"), "so");
+  assert.equal(normalizeProvider("神马"), "shenma");
+  assert.equal(normalizeProvider("quark"), "quark");
   assert.equal(normalizeProvider("DDG"), "duckduckgo");
   assert.equal(normalizeProvider(undefined), "auto");
 });
@@ -606,7 +654,7 @@ test("web_search 并行打多个引擎并融合结果：一家跑偏不拖累整
     );
   }) as typeof fetch;
 
-  const tool = createWebSearchTool({ fetchImpl: fakeFetch });
+  const tool = createWebSearchTool({ fetchImpl: fakeFetch, deepPages: [] });
   const registry = new ToolRegistry().register(tool);
   const res = await registry.invoke(
     { id: "c1", name: "web_search", args: { query: "张铁牛在网络上指的是谁" } },
@@ -623,9 +671,10 @@ test("web_search 并行打多个引擎并融合结果：一家跑偏不拖累整
   assert.equal(payload.provider, "bing");
   assert.ok((payload.engines ?? []).includes("bing"));
   assert.equal(payload.results[0]!.url, "https://news.test/1");
-  // 并行：三家都被调用，不再"第一家失败才换下一家"
-  assert.equal(calls.length, 3);
+  // 并行：中文链上的每个引擎都被调用，不再"第一家失败才换下一家"
+  assert.equal(calls.length, 4);
   assert.ok(calls.some((c) => c.includes("so.com")));
+  assert.ok(calls.some((c) => c.includes("quark.sm.cn")));
   assert.ok(calls.some((c) => c.includes("bing.com")));
 });
 
@@ -662,7 +711,7 @@ test("web_search 支持强制指定 provider，不会偷偷换引擎", async () 
     calls.push(String(input));
     return new Response(SO_HTML, { headers: { "content-type": "text/html" } });
   }) as typeof fetch;
-  const tool = createWebSearchTool({ fetchImpl: fakeFetch });
+  const tool = createWebSearchTool({ fetchImpl: fakeFetch, deepPages: [] });
   const registry = new ToolRegistry().register(tool);
   await registry.invoke(
     { id: "c1", name: "web_search", args: { query: "沙虫酸奶", provider: "so" } },
@@ -672,17 +721,17 @@ test("web_search 支持强制指定 provider，不会偷偷换引擎", async () 
   assert.match(calls[0]!, /so\.com/);
 });
 
-// ---------- .env 载入（让 npm run ruoxi 开箱即用） ----------
+// ---------- .env 载入（让 npm run lingming 开箱即用） ----------
 
 test(".env：解析引号/注释/export 前缀，且不覆盖已有环境变量", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "ruoxi-env-"));
+  const dir = await mkdtemp(join(tmpdir(), "lingming-env-"));
   await writeFile(
     join(dir, ".env"),
     [
       "# 注释行应被忽略",
       "",
       'DASHSCOPE_API_KEY="sk-from-file"',
-      "export RUOXI_MODEL=qwen-plus",
+      "export LINGMING_MODEL=qwen-plus",
       "BAD LINE WITHOUT EQUALS",
       "EMPTY=",
     ].join("\n"),
@@ -690,18 +739,18 @@ test(".env：解析引号/注释/export 前缀，且不覆盖已有环境变量"
   );
 
   // 环境变量里已有的键必须赢，否则「我明明 export 了」会变成最难查的问题
-  const env: NodeJS.ProcessEnv = { RUOXI_MODEL: "from-shell" };
+  const env: NodeJS.ProcessEnv = { LINGMING_MODEL: "from-shell" };
   const info = loadDotEnv(dir, env);
 
   assert.equal(env.DASHSCOPE_API_KEY, "sk-from-file"); // 引号被剥掉
-  assert.equal(env.RUOXI_MODEL, "from-shell"); // 未被文件覆盖
+  assert.equal(env.LINGMING_MODEL, "from-shell"); // 未被文件覆盖
   assert.deepEqual(info.applied, ["DASHSCOPE_API_KEY"]);
-  assert.deepEqual(info.skipped, ["RUOXI_MODEL"]);
+  assert.deepEqual(info.skipped, ["LINGMING_MODEL"]);
   assert.deepEqual(info.ignoredLines, [5, 6]); // 无等号行、空值行
 });
 
 test(".env：文件不存在时静默返回，不报错也不注入任何键", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "ruoxi-env-empty-"));
+  const dir = await mkdtemp(join(tmpdir(), "lingming-env-empty-"));
   const env: NodeJS.ProcessEnv = {};
   const info = loadDotEnv(dir, env);
   assert.equal(info.file, undefined);

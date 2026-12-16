@@ -1,10 +1,10 @@
 # 接入评测平台（headless）
 
 平台（Harness Bench）按固定契约启动 Agent：**一次一题、无交互、跑完退出**。
-`ruoxi` 用同一条命令同时满足「交互工具」和「评测程序」两种身份，不需要额外写包装脚本。
+`lingming` 用同一条命令同时满足「交互工具」和「评测程序」两种身份，不需要额外写包装脚本。
 
 ```bash
-ruoxi \
+lingming \
 --baseurl "https://bench.ainami.tech/model/v1" \
 --key     "<临时凭据>" \
 prompt    "核对发票金额和清单是否一致。
@@ -21,7 +21,7 @@ prompt    "核对发票金额和清单是否一致。
 
 ```bash
 cd agent-harness && npm run build && npm link
-# 之后 Runner 里直接写 -- ruoxi
+# 之后 Runner 里直接写 -- lingming
 ```
 
 ## Windows：Runner 需要一个真正的 `.exe`
@@ -32,7 +32,7 @@ cd agent-harness && npm run build && npm link
 所以项目额外产出一个真正的 PE 入口：
 
 ```bash
-npm run build && npm run build:exe     # 生成 ./ruoxi.exe
+npm run build && npm run build:exe     # 生成 ./lingming.exe
 ```
 
 它是 Node 官方 SEA 的转发壳：里面只有几十行"把参数转给同目录 build/ 入口"的代码，
@@ -41,11 +41,11 @@ npm run build && npm run build:exe     # 生成 ./ruoxi.exe
 跑分时用**路径**而不是命令名：
 
 ```bash
-harness-bench run --data-id <bench@version> -- ./ruoxi.exe
+harness-bench run --data-id <bench@version> -- ./lingming.exe
 # 或绝对路径；路径含空格时用双引号包住
 ```
 
-`-- ruoxi`（命令名）在 Windows 上会命中 `.cmd`，不要这样写。
+`-- lingming`（命令名）在 Windows 上会命中 `.cmd`，不要这样写。
 
 ## 输出
 
@@ -73,7 +73,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 平台说「模型由平台指定」，但请求体里仍要带 `model` 字段。取值顺序：
 
-1. `--model` / `RUOXI_BENCH_MODEL` / `RUOXI_MODEL`；
+1. `--model` / `LINGMING_BENCH_MODEL` / `LINGMING_MODEL`；
 2. 向 `<baseurl>/models` 探测一次，取列表里的第一个 id（5 秒超时，失败不阻塞）；
 3. 都拿不到就填 `default` —— 平台按临时凭据路由时通常忽略该字段。
 
@@ -84,7 +84,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 `trace.jsonl` 写在工作目录，UTF-8、每行一个完整 JSON、无空行、无 BOM。
 
 ```json
-{"seq":0,"turn":0,"time":1796867509620,"role":"system","content":"你是 ruoxi，..."}
+{"seq":0,"turn":0,"time":1796867509620,"role":"system","content":"你是 lingming，..."}
 {"seq":1,"turn":1,"time":1796867509621,"role":"user","content":"求 19 与 23 的和，并把结果写入 answer.txt。"}
 {"seq":2,"turn":1,"time":1796867509629,"role":"assistant","content":""}
 {"seq":3,"turn":1,"time":1796867509630,"role":"tool","name":"write_file","arguments":{"path":"answer.txt","text":"42"},"result":"{\"path\":\"answer.txt\",\"bytes\":2}","end_time":1796867509629}
@@ -134,7 +134,22 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 所以 `web_search` 一次并行打多个后端：
 
 - 中文 → 360 / 必应 / 百度；英文 → 必应 / 360；三家同时发，总耗时≈最慢的一个（实测 0.4~1.5s，原来是串行相加）；
-- 结果按**与 query 的字符覆盖率**重排、按 URL 去重（同 URL 保留摘要更完整的那条），再融合成 5 条；
+- **实测只有 360 真能用**：必应静默降级（问"Apple CEO Tim Cook"给 Apple 官网首页），
+  `www.bing.com` 常返回 0 字节空 body——这个"失败"反而是好事，失败了就不贡献候选；
+  换 `cn.bing.com` 能拿到 10 条正文，但全是降级噪音，360 结果少时会补位把整题带偏，所以故意保持 www 域名。
+  百度稳定撞安全验证（返回 3KB 验证页）；
+- **360 翻页试过，默认关闭**：翻第 2 页候选能翻倍（MiniMax 题"上市开支"数据只在第 2 页出现），
+  但整榜实测 85.71% → 71.43%、token +43%，候选变多后模型抓得更多反而被带偏。
+  开关保留在 `deepPages` 选项里，默认 `[]`；
+- 结果按四个信号打分排序：**标题命中**（权重最高）、**摘要命中**、**词块覆盖**（单字概念也算命中）、
+  **跨引擎共识**（同一个 URL 被几家同时返回更可信），再叠加**域名先验**（gov/edu/百科/权威媒体加分，
+  内容农场与站内问答降权）；同时按 URL 去重、同站最多 2 条，避免聚合站占满结果位；
+- 标题整串复述 query 的"最新相关信息"聚合卡片会被压到内容页之后；
+- **时效**：query 里出现"最新/最近/今年"这类相对时间词时，① 并行补一条「核心词 + 当前年份」的变体，
+  和主搜索同时发、不额外占时间（只发前两个引擎）；② 结果里提到的最近年份越旧扣分越多，
+  问"最新"却给 2023 年的旧文会沉下去；没写日期的结果保持中性，不因"没日期"被打压；
+- 影视/短视频站（360kan、好看、抖音等）且标题是复述式的，直接沉底——这类页面对文字检索只有噪音；
+- 所有引擎都没匹配上时，自动剥掉疑问词、用核心词再搜一轮（仅在低置信时触发，且已发过时效变体就不重复）；
 - 每个后端 6 秒超时，失败/被反爬只记一条 `tried`，不影响其它家的结果；
 - DuckDuckGo 在评测网络里长期不可达，已从自动链里移除（仍可 `provider=duckduckgo` 指定）。
 
@@ -156,7 +171,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 ## 轮次与收尾
 
-- 默认 10 轮、32 次工具调用，可用 `RUOXI_BENCH_MAX_TURNS` / `RUOXI_BENCH_MAX_TOOL_CALLS` 调；
+- 默认 10 轮、32 次工具调用，可用 `LINGMING_BENCH_MAX_TURNS` / `LINGMING_BENCH_MAX_TOOL_CALLS` 调；
 - **最后 2 轮会摘掉工具**（请求里 `tools: []`），并追加一句"预算即将用尽，立即作答"。
   看图题最容易犯的毛病就是"再核实一下"，一路抓到第 10 轮、最后一句答复都没有 ——
   实测两题都是这么丢分的，硬约束比提示词可靠；
@@ -203,9 +218,9 @@ http.createServer((req, res) => {
 EOF
 node /tmp/mock-model.mjs &
 
-# 2) 空目录里按 Runner 的方式启动（Windows 用 ./ruoxi.exe，其它平台用 ruoxi）
+# 2) 空目录里按 Runner 的方式启动（Windows 用 ./lingming.exe，其它平台用 lingming）
 mkdir -p /tmp/try && cd /tmp/try
-ruoxi.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
+lingming.exe --baseurl "http://127.0.0.1:8899/v1" --key "demo-key" \
   prompt "求 19 与 23 的和，并把结果写入 answer.txt。"; echo "exit=$?"
 
 # 3) 自查：标记成对、JSON 三字段、产物可读、轨迹逐行合法
@@ -223,15 +238,15 @@ cat answer.txt && head -3 trace.jsonl
 | `output_error`：轨迹某行格式错误 | 写到一半被截断，或出现了空行 | 不要自己拼 JSONL，用 `src/bench/trace.ts`；它按整行写并在超限时停写 |
 | `output_error`：文件缺失 / 简介为空 | 产物没真的落盘，或只写了绝对路径 | 用 `write_file` 写进工作目录；简介由收集器自动生成，不要手写空串 |
 | 每题都是 `error`，answer 是 `fetch failed` | `--baseurl` 不可达或凭据过期 | `curl <baseurl>/models -H "authorization: Bearer <key>"` 先验 |
-| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `RUOXI_BENCH_MAX_TURNS`（默认 8）；提示词已要求「接近上限立刻收敛」 |
+| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `LINGMING_BENCH_MAX_TURNS`（默认 8）；提示词已要求「接近上限立刻收敛」 |
 
 ## 环境变量（可选）
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `RUOXI_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
-| `RUOXI_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
-| `RUOXI_BENCH_MAX_TURNS` | 8 | agent 最大轮次（最后 2 轮收工具） |
-| `RUOXI_BENCH_MAX_TOOL_CALLS` | 14 | 单题工具调用上限 |
-| `RUOXI_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
-| `RUOXI_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |
+| `LINGMING_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
+| `LINGMING_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
+| `LINGMING_BENCH_MAX_TURNS` | 8 | agent 最大轮次（最后 2 轮收工具） |
+| `LINGMING_BENCH_MAX_TOOL_CALLS` | 14 | 单题工具调用上限 |
+| `LINGMING_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
+| `LINGMING_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |

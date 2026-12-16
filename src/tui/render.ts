@@ -40,13 +40,13 @@ export function palette(color: boolean): Palette {
   return color ? ANSI : PLAIN;
 }
 
-/** 纯 ASCII 画出 RUOXI 字样：不依赖任何花体字，任何终端字体都能对齐 */
-export const RUOXI_BANNER = [
-  "RRRR   U   U   OOO   X   X  IIIII",
-  "R   R  U   U  O   O   X X     I  ",
-  "RRRR   U   U  O   O    X      I  ",
-  "R R    U   U  O   O   X X     I  ",
-  "R  RR   UUU    OOO   X   X  IIIII",
+/** 纯 ASCII 画出 LINGMING 字样：不依赖任何花体字，任何终端字体都能对齐 */
+export const LINGMING_BANNER = [
+  "L      IIIII  N   N   GGG   M   M  IIIII  N   N   GGG ",
+  "L        I    NN  N  G      MM MM    I    NN  N  G    ",
+  "L        I    N N N  G  GG  M M M    I    N N N  G  GG",
+  "L        I    N  NN  G   G  M   M    I    N  NN  G   G",
+  "LLLLL  IIIII  N   N   GGG   M   M  IIIII  N   N   GGG ",
 ].join("\n");
 
 export interface BannerInfo {
@@ -59,7 +59,7 @@ export interface BannerInfo {
 /** 顶部：ASCII + 标题 + 快捷键提示 */
 export function renderBanner(info: BannerInfo, p: Palette = PLAIN): string {
   const lines = [
-    p.cyan(RUOXI_BANNER),
+    p.cyan(LINGMING_BANNER),
     "",
     ` ${p.bold(info.agent ?? "agent-harness")}`,
   ];

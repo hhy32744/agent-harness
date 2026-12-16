@@ -23,6 +23,8 @@ export interface AgentOptions {
   extraRules?: string[];
   /** 直接给一整份系统提示词；给了就不再自动拼 */
   systemPrompt?: string;
+  /** 工具出站请求用的 fetch；不传则用全局 fetch */
+  fetch?: typeof fetch;
   /** 事件回调，CLI 用来实时打印，测试用来断言 */
   onEvent?: (event: SessionEvent) => void;
   /** 仅用于事件记录里标识是哪个 agent */
@@ -61,6 +63,14 @@ export async function runAgent(
   const userEvent = session.record("user.message", { chars: input.length, preview: input.slice(0, 120) });
   opts.onEvent?.(userEvent);
 
-  const result = await runAgentLoop({ llm: opts.llm, registry, session, scope, signal, onEvent: opts.onEvent });
+  const result = await runAgentLoop({
+    llm: opts.llm,
+    registry,
+    session,
+    scope,
+    signal,
+    fetch: opts.fetch,
+    onEvent: opts.onEvent,
+  });
   return { result, session };
 }

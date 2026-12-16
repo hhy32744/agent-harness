@@ -38,6 +38,8 @@ export interface LoopDeps {
   session: Session;
   scope: Scope;
   signal?: AbortSignal;
+  /** 工具出站请求用的 fetch（评测环境里是走平台代理的版本）；不传则用全局 fetch */
+  fetch?: typeof fetch;
   /** 事件外抛，CLI 用来实时打印，测试用来断言 */
   onEvent?: (event: SessionEvent) => void;
 }
@@ -45,7 +47,7 @@ export interface LoopDeps {
 const ZERO_USAGE: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
 export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
-  const { llm, registry, session, scope, signal, onEvent } = deps;
+  const { llm, registry, session, scope, signal, onEvent, fetch: toolFetch } = deps;
   const maxTurns = scope.policy.maxTurns;
   const maxToolCalls = scope.policy.maxToolCalls;
 
@@ -122,6 +124,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
           scope,
           sessionId: session.id,
           signal,
+          fetch: toolFetch,
           logger: (event, detail) => {
             // 工具内部上报细粒度事件（抓取耗时、字节数等）
             emit("tool.note", { event, detail: detail as Record<string, unknown> }, turns);

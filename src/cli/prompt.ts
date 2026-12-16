@@ -1,5 +1,5 @@
 /**
- * 非交互任务：ruoxi prompt "<文本>" 就是它。
+ * 非交互任务：lingming prompt "<文本>" 就是它。
  *
  * 与交互模式的唯一区别是会话生命周期：这里一次任务一个 Session，
  * 跑完打印结果就退出 —— 适合放进脚本、CI、定时任务里。
@@ -45,7 +45,7 @@ export async function runPromptTask(task: string, opts: PromptOptions): Promise<
       scope: opts.scope,
       role: opts.role,
       extraRules: opts.extraRules,
-      name: opts.name ?? "ruoxi-prompt",
+      name: opts.name ?? "lingming-prompt",
       onEvent: (event) => {
         opts.onEvent?.(event);
         if (!verbose) return;

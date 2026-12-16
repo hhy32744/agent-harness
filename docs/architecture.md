@@ -34,8 +34,8 @@ tests/     ─┘
 | 系统提示词 | `src/system-prompt/` | 按当前工具集与作用域动态拼装提示词 |
 | 主循环 | `src/agent-loop/` | **唯一控制流**：`llm.chat → tool_calls → 执行 → 回填 → 再问模型` |
 | 装配 | `src/agent/` | `runAgent`：建工具表、建会话、塞提示词、调用主循环 |
-| 终端界面 | `src/tui/` | `ruoxi tui`：ASCII banner + 工具时间线（真实耗时）+ 状态栏 + 会话 JSONL 落盘；纯渲染函数可离线断言 |
-| 命令行 | `src/cli/` | `ruoxi` 子命令：`chat` / `tui` / `preset` / `prompt` / `read` / `doctor` / `remote`，见 [命令行文档](cli.md) |
+| 终端界面 | `src/tui/` | `lingming tui`：ASCII banner + 工具时间线（真实耗时）+ 状态栏 + 会话 JSONL 落盘；纯渲染函数可离线断言 |
+| 命令行 | `src/cli/` | `lingming` 子命令：`chat` / `tui` / `preset` / `prompt` / `read` / `doctor` / `remote`，见 [命令行文档](cli.md) |
 | 公共出口 | `src/index.ts` | 上层唯一 import 入口 |
 
 `agent` 这一层只有一个函数、一个 `for` 都没有。想控制会话生命周期（续跑、分支）就绕开 `runAgent`，直接调底层的 `runAgentLoop`——它本来就接受一个现成的 `Session`。
@@ -118,11 +118,11 @@ flowchart TD
 
 ```
 build/src/...             ← 内核（可单独引用，入口 build/src/index.js）
-build/src/cli/entry.js    ← ruoxi 可执行入口（package.json 的 bin.ruoxi，保留 shebang）
+build/src/cli/entry.js    ← lingming 可执行入口（package.json 的 bin.lingming，保留 shebang）
 build/examples/cli.js     ← npm run demo 的入口
 build/examples/fetch-basics.js  ← npm run demo:fetch 的入口
 build/tests/core.test.js  ← npm test 的入口
 build/tests/cli.test.js   ← npm test 的入口
 ```
 
-`package.json` 的 `main` 指向 `build/src/index.js`，`bin.ruoxi` 指向 `build/src/cli/entry.js`。`build/`、`out/`、`node_modules/` 都不纳入版本控制。
+`package.json` 的 `main` 指向 `build/src/index.js`，`bin.lingming` 指向 `build/src/cli/entry.js`。`build/`、`out/`、`node_modules/` 都不纳入版本控制。

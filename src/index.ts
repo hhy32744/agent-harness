@@ -43,7 +43,7 @@ export {
   renderHelp,
   newRenderState,
   palette,
-  RUOXI_BANNER,
+  LINGMING_BANNER,
 } from "./tui/render";
 export type { Palette, RenderState } from "./tui/render";
 
@@ -57,11 +57,20 @@ export {
   createWebSearchTool,
   parseSearchHtml,
   parseSoHtml,
+  parseSoMobileHtml,
   parseBaiduHtml,
   parseBingHtml,
+  parseBingRss,
   parseDuckDuckGoHtml,
   parseTavilyJson,
   hitCoverage,
+  coverageOf,
+  blockCoverage,
+  authorityOf,
+  hasFreshnessIntent,
+  extractYears,
+  recencyBonus,
+  mergeHits,
   normalizeProvider,
   resolveSearchChain,
   clearSearchCache,
@@ -71,7 +80,17 @@ export {
   createToolset,
   DEFAULT_TOOL_NAMES,
 } from "./tools";
-export type { JsonSchema, SearchHit, SearchProvider, ToolContext, ToolDefinition, ToolResult, ToolSpec } from "./tools";
+export type {
+  JsonSchema,
+  SearchHit,
+  SearchProvider,
+  SearchAttempt,
+  MergeOptions,
+  ToolContext,
+  ToolDefinition,
+  ToolResult,
+  ToolSpec,
+} from "./tools";
 
 export type {
   AssistantMessage,

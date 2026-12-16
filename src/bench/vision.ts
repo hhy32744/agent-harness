@@ -243,3 +243,77 @@ function guessImageType(url: string): string | undefined {
   if (path.endsWith(".gif")) return "image/gif";
   return undefined;
 }
+
+/**
+ * 图片题的关键线索（骰子数、索引号、决议编号、榜单文字）只存在于像素里。
+ * 如果主循环的 vision 通道被网关降级，模型就看不到图、只能瞎猜——这正是
+ * 图片题丢分的根因（UNESCO 题还因此编造了「编号 1714」）。
+ *
+ * 这里参照满分选手的 annotate() 思路：在题目解析阶段，用同一个模型对每张图
+ * 做一次独立的 OCR 调用，把图里的文字提前提取出来注入题面。这样即使 vision
+ * 降级，模型也能从文本里读到图上的关键信息，而不是靠搜索硬猜。
+ *
+ * 注意：OCR 调用必须复用走平台代理的 fetch（否则平台判「无法验证 HTTPS 连接」），
+ * 所以这里不新建 client，而是直接拿上层已经建好的 baseLlm 来发一个纯文本 + 图的请求。
+ */
+
+/** 单张图的 OCR 结果 */
+export interface OcrResult {
+  index: number;
+  text: string;
+  ok: boolean;
+  reason?: string;
+}
+
+/**
+ * 对已加载的图片做 OCR，返回每张图的文字提取结果。
+ * 任何一张失败都不影响其它张，也不影响主流程（OCR 只是增强，不是必需）。
+ */
+export async function ocrImages(
+  images: readonly LoadedImage[],
+  llm: LLMClient,
+): Promise<OcrResult[]> {
+  const results: OcrResult[] = [];
+  for (const img of images) {
+    try {
+      const reply = await llm.chat({
+        tools: [],
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text:
+                  "请把这张图片里的所有文字、数字、编号、符号原样提取出来。只输出你看到的内容，不要解释、不要补充、不要猜测图里没有的东西。如果图里没有任何文字，就输出「（无文字）」。",
+              },
+              { type: "image_url", image_url: { url: img.dataUrl, detail: "high" } },
+            ],
+          },
+        ],
+      });
+      const text = (reply.content ?? "").trim();
+      results.push({ index: img.index, text, ok: text.length > 0, reason: text.length === 0 ? "空结果" : undefined });
+    } catch (err) {
+      results.push({
+        index: img.index,
+        text: "",
+        ok: false,
+        reason: err instanceof Error ? err.message.slice(0, 120) : String(err),
+      });
+    }
+  }
+  return results;
+}
+
+/**
+ * 把 OCR 结果拼成一段注入题面的补充文本。
+ * 空结果 / 全部失败时返回空串，表示「没有额外文字可注入」。
+ */
+export function buildOcrInjection(results: readonly OcrResult[]): string {
+  const ok = results.filter((r) => r.ok && r.text !== "（无文字）");
+  if (ok.length === 0) return "";
+
+  const lines = ok.map((r) => `附件 ${r.index} 图片文字：\n${r.text}`).join("\n\n");
+  return `\n\n（以下是从题目图片中提取的文字，供参考，最终答案仍以题目要求为准）\n${lines}`;
+}

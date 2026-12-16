@@ -13,10 +13,12 @@ import type { SearchProvider } from "./builtin/websearch";
 export const DEFAULT_TOOL_NAMES = ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"] as const;
 
 export interface ToolsetOptions {
-  /** 覆盖搜索端点（默认取 RUOXI_SEARCH_ENDPOINT） */
+  /** 覆盖搜索端点（默认取 LINGMING_SEARCH_ENDPOINT） */
   searchEndpoint?: string;
   /** 搜索后端；auto 表示按 query 语种自动选并逐级回退 */
   searchProvider?: SearchProvider | "auto";
+  /** Tavily API key；显式传入时优先于环境变量 LINGMING_TAVILY_KEY */
+  searchApiKey?: string;
   /** 便于测试注入 fetch */
   fetchImpl?: typeof fetch;
 }
@@ -30,6 +32,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
           createWebSearchTool({
             endpoint: options.searchEndpoint,
             provider: options.searchProvider,
+            apiKey: options.searchApiKey,
             fetchImpl: options.fetchImpl,
           }),
         );

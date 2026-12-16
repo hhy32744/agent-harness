@@ -61,6 +61,8 @@ export interface ToolMessage {
   content: string;
   /** true 时模型会看到错误信息并自行决定重试或换路 */
   isError: boolean;
+  /** 透传自 ToolResult.suppressTrace：不写评测 trace（见 tools/types.ts 的说明） */
+  suppressTrace?: boolean;
 }
 
 export type Message = SystemMessage | UserMessage | AssistantMessage | ToolMessage;

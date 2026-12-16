@@ -20,12 +20,165 @@ import { parseArgv, UsageError } from "../src/cli/args";
 import { Redactor, extractAttachments, isSignedUrl, stripSignedQuery } from "../src/bench/redact";
 import { createBenchTools, resolveInside } from "../src/bench/tools";
 import { TraceWriter } from "../src/bench/trace";
-import { runBench } from "../src/bench/runner";
+import { buildBenchSystemPrompt } from "../src/bench/prompt";
+import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, isHostDenied } from "../src/bench/tools";
+import { confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import { FinalizeLLM } from "../src/bench/finalize";
 import type { AssistantMessage, Message } from "../src/types";
 
 // ---------------------------------------------------------------- 纯函数层
+
+test("模型探测：候选被端点拒绝时退到列表第一条，网络错误不换模型", async () => {
+  const mk = (status: number) => {
+    const calls: string[] = [];
+    const impl = (async (_url: string, init?: { body?: string }) => {
+      calls.push(JSON.parse(init?.body ?? "{}").model);
+      return { ok: status >= 200 && status < 300, status } as Response;
+    }) as unknown as typeof fetch;
+    return { impl, calls };
+  };
+  const logs: string[] = [];
+  const log = (l: string) => logs.push(l);
+
+  // 只有单个候选：不打探，直接用
+  let { impl, calls } = mk(200);
+  assert.equal(await confirmModel("only", ["only"], "http://x/v1", "k", impl, log), "only");
+  assert.equal(calls.length, 0);
+
+  // 首选被 400 拒绝 → 退到列表第一条（网关自己排的默认值）
+  const byModel = (ok: string[]) => {
+    const seen: string[] = [];
+    const impl2 = (async (_url: string, init?: { body?: string }) => {
+      const m = JSON.parse(init?.body ?? "{}").model as string;
+      seen.push(m);
+      return { ok: ok.includes(m), status: ok.includes(m) ? 200 : 400 } as Response;
+    }) as unknown as typeof fetch;
+    return { impl: impl2, calls: seen };
+  };
+  ({ impl, calls } = byModel(["gw-model"]));
+  assert.equal(await confirmModel("deepseek-v4.1-flash", ["gw-model", "deepseek-v4.1-flash"], "http://x/v1", "k", impl, log), "gw-model");
+  assert.deepEqual(calls, ["deepseek-v4.1-flash", "gw-model"]);
+
+  // 网络错误（抛异常）视为 unknown，不换模型
+  const throwImpl = (async () => { throw new Error("boom"); }) as unknown as typeof fetch;
+  assert.equal(await confirmModel("a", ["b", "a"], "http://x/v1", "k", throwImpl, log), "a");
+});
+
+test("probeModel：4xx 判 rejected，5xx 与网络异常判 unknown", async () => {
+  const stub = (status: number) => (async () => ({ ok: status < 300, status }) as Response) as unknown as typeof fetch;
+  assert.equal(await probeModel("http://x/v1", "k", "m", stub(200)), "ok");
+  assert.equal(await probeModel("http://x/v1", "k", "m", stub(404)), "rejected");
+  assert.equal(await probeModel("http://x/v1", "k", "m", stub(400)), "rejected");
+  assert.equal(await probeModel("http://x/v1", "k", "m", stub(500)), "unknown");
+  const bad = (async () => { throw new Error("net"); }) as unknown as typeof fetch;
+  assert.equal(await probeModel("http://x/v1", "k", "m", bad), "unknown");
+});
+
+test("提示词按是否允许抓取分支：关掉时不再教模型去 web_fetch", () => {
+  const base = { cwd: "X", tools: [], maxTurns: 8, maxToolCalls: 14 };
+  const withFetch = buildBenchSystemPrompt({ ...base, allowFetch: true });
+  assert.match(withFetch, /web_fetch/);
+
+  const noFetch = buildBenchSystemPrompt({ ...base, allowFetch: false });
+  assert.doesNotMatch(noFetch, /web_fetch/);
+  assert.match(noFetch, /不能抓取网页正文/);
+  // 不传等于允许（交互/测试场景保持原行为）
+  assert.match(buildBenchSystemPrompt(base), /web_fetch/);
+});
+
+test("UGC 站点不抓取：后缀匹配，且不影响正常站点", async () => {
+  assert.equal(isHostDenied("www.zhihu.com", DEFAULT_FETCH_DENY), true);
+  assert.equal(isHostDenied("zhuanlan.zhihu.com", DEFAULT_FETCH_DENY), true);
+  assert.equal(isHostDenied("www.gov.cn", DEFAULT_FETCH_DENY), false);
+  // 后缀必须按标签边界匹配，别把 notzhihu.com 也拦了
+  assert.equal(isHostDenied("notzhihu.com", DEFAULT_FETCH_DENY), false);
+
+  let calls = 0;
+  const inner = {
+    name: "web_fetch",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    run: async () => {
+      calls += 1;
+      return { content: "ok" };
+    },
+  };
+  const tool = capFetchPerHost(inner as never, 2);
+  const ctx = { scope: {} as never, sessionId: "s", logger: () => {} };
+  const skipped = await tool.run({ url: "https://www.zhihu.com/people/x" }, ctx);
+  assert.match(skipped.content, /不抓取/);
+  assert.equal(calls, 0, "被拦的站点不应真的出网");
+  // 关键：被 deny 的调用要带 suppressTrace，避免把 zhihu 这类 URL 写进评测 trace 触发平台核验失败
+  assert.equal(skipped.suppressTrace, true, "被拦站点的调用必须标记不写 trace");
+});
+
+test("搜索次数软上限：达到上限后不再出网，返回温和收尾提示", async () => {
+  let calls = 0;
+  const inner = {
+    name: "web_search",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    run: async () => {
+      calls += 1;
+      return { content: "{\"count\":1}" };
+    },
+  };
+  const tool = capToolCalls(inner as never, 3);
+  const ctx = { scope: {} as never, sessionId: "s", logger: () => {} };
+
+  for (let i = 0; i < 3; i += 1) await tool.run({ query: `q${i}` }, ctx);
+  assert.equal(calls, 3, "上限内应正常出网");
+
+  const fourth = await tool.run({ query: "q4" }, ctx);
+  assert.equal(calls, 3, "第 4 次不应再出网");
+  assert.match(fourth.content, /上限/);
+  assert.match(fourth.content, /直接作答/);
+});
+
+test("同一主机最多抓 2 次：第 3 次直接跳过并提示改用搜索摘要", async () => {
+  let calls = 0;
+  const inner = {
+    name: "web_fetch",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    run: async () => {
+      calls += 1;
+      return { content: "ok" };
+    },
+  };
+  const tool = capFetchPerHost(inner as never, 2);
+  const ctx = { scope: {} as never, sessionId: "s", logger: () => {} };
+
+  for (let i = 0; i < 3; i += 1) {
+    await tool.run({ url: "https://example.com/people/x" }, ctx);
+  }
+  // 同一主机的不同路径共享额度
+  const fourth = await tool.run({ url: "https://example.com/api/v4/members/x" }, ctx);
+  assert.equal(calls, 2, "只应真正发出 2 次请求");
+  assert.match(fourth.content, /skipped/);
+  // 换主机不受影响
+  await tool.run({ url: "https://www.gov.cn/a.htm" }, ctx);
+  assert.equal(calls, 3);
+});
+
+test("模型探测：不取列表首条，优先无代理前缀、非快照的 deepseek 稳定别名", () => {
+  // 聚合端点（阿里云兼容模式）首条是 MiniMax，直接取首条会悄悄换模型
+  assert.equal(
+    pickModelId(["MiniMax/MiniMax-M4", "qwen4-35b-a3b", "deepseek-v4.1-flash-1017", "deepseek-v4.1-flash"]),
+    "deepseek-v4.1-flash",
+  );
+  // 带代理前缀的路由与快照都让位于别名
+  assert.equal(pickModelId(["vanchin/deepseek-v4.1-flash", "deepseek-v4-pro-0813", "deepseek-v4-pro"]), "deepseek-v4-pro");
+  // 官方端点：只有两个，选对话档而不是 reasoner
+  assert.equal(pickModelId(["deepseek-reasoner", "deepseek-chat"]), "deepseek-chat");
+  // 只有代理路由时也照用
+  assert.equal(pickModelId(["deepseek/deepseek-v4.1-flash"]), "deepseek/deepseek-v4.1-flash");
+  // 非对话模型优先被剔除
+  assert.equal(pickModelId(["deepseek-embed-v2", "glm-5.4"]), "glm-5.4");
+  // 空列表交给上层回退
+  assert.equal(pickModelId([]), undefined);
+});
 
 test("extractAttachments：按出现顺序编号，图片与文件都算，重复 URL 只编一次", () => {
   const prompt = [
@@ -72,7 +225,7 @@ test("isSignedUrl / stripSignedQuery：只对有签名参数的 URL 动手", () 
 });
 
 test("resolveInside：工作目录内放行，`..` 与绝对路径逃逸拒绝", () => {
-  const cwd = join(tmpdir(), "ruoxi-inside");
+  const cwd = join(tmpdir(), "lingming-inside");
   assert.equal(resolveInside(cwd, "answer.txt"), join(cwd, "answer.txt"));
   assert.equal(resolveInside(cwd, "reports/a.md"), join(cwd, "reports", "a.md"));
   assert.equal(resolveInside(cwd, "../escape.txt"), null);
@@ -81,7 +234,7 @@ test("resolveInside：工作目录内放行，`..` 与绝对路径逃逸拒绝",
 });
 
 test("write_file：正常写入成功，越界写入被拒绝", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-tool-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-tool-"));
   try {
     const [write] = createBenchTools({ cwd });
     const ok = await write!.run({ path: "out/answer.txt", text: "42" }, {} as never);
@@ -98,7 +251,7 @@ test("write_file：正常写入成功，越界写入被拒绝", async () => {
 });
 
 test("TraceWriter：seq 连续、首条 turn=0、tool 记录带对象参数与结果", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ruoxi-trace-"));
+  const dir = mkdtempSync(join(tmpdir(), "lingming-trace-"));
   const file = join(dir, "trace.jsonl");
   try {
     const trace = new TraceWriter(file, new Redactor({ secrets: ["secret-key-123"] }));
@@ -128,7 +281,7 @@ test("TraceWriter：seq 连续、首条 turn=0、tool 记录带对象参数与�
 });
 
 test("TraceWriter：time 严格递增，超长字段按字节截断", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ruoxi-trace-clamp-"));
+  const dir = mkdtempSync(join(tmpdir(), "lingming-trace-clamp-"));
   const file = join(dir, "trace.jsonl");
   try {
     const trace = new TraceWriter(file, new Redactor());
@@ -253,7 +406,7 @@ const ENTRY = join(__dirname, "..", "src", "cli", "entry.js");
 
 test("端到端：command 契约、hb_result、产物与轨迹全部合规", async () => {
   const mock = await startMockModel();
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-e2e-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-e2e-"));
   const key = "test-key-abcdef123456";
   try {
     const run = await runCli(
@@ -310,7 +463,7 @@ test("端到端：command 契约、hb_result、产物与轨迹全部合规", asy
 });
 
 test("端到端：模型不可达时仍输出合法结果块，退出码只表示结果是否交付", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-fail-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-fail-"));
   try {
     const run = await runCli(
       [ENTRY, "--baseurl", "http://127.0.0.1:9/v1", "--key", "test-key-abcdef", "prompt", "随便答一句"],
@@ -346,7 +499,7 @@ function scriptedLLM(steps: AssistantMessage[]): { chat: () => Promise<Assistant
 }
 
 test("runBench：循环停在 tool 记录时，轨迹会补一条 assistant 收尾", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-tail-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-tail-"));
   try {
     let n = 0;
     const result = await runBench({
@@ -382,7 +535,7 @@ test("runBench：循环停在 tool 记录时，轨迹会补一条 assistant 收�
 });
 
 test("runBench：无模型名时回退 default，附件链接不出现在轨迹里", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-run-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-run-"));
   try {
     const llm = scriptedLLM([
       { role: "assistant", content: "", toolCalls: [] },
@@ -410,7 +563,7 @@ test("runBench：无模型名时回退 default，附件链接不出现在轨迹�
 });
 
 test("runBench：模型在答复里粘贴凭据，answer 也会被脱敏", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "ruoxi-bench-answer-"));
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-answer-"));
   try {
     const key = "sk-test-999888777";
     const result = await runBench({

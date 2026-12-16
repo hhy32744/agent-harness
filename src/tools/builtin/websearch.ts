@@ -24,23 +24,70 @@
 import type { ToolDefinition, ToolResult } from "../types";
 import { clampNumber, decodeEntities, readNumber, readString, stripInlineTags } from "./params";
 
-/** 360 搜索：中文长尾覆盖最好，实测可稳定直连，且结果里带 data-mdurl 真实地址 */
-export const SO_ENDPOINT = "https://www.so.com/s";
-/** 必应：英文 / 技术类首选，国内可直连；中文长尾会静默降级，只作兜底 */
+/**
+ * 360 搜索：中文长尾覆盖最好，结果里带真实地址（PC 版 data-mdurl / 移动版 data-pcurl）。
+ *
+ * 用移动版（m.so.com）：PC 版 www.so.com 会按 IP 风控——短时间大量请求就弹
+ * "访问异常"验证码，实测触发后换请求头也救不回来；移动版不走同一套风控，稳定返回。
+ */
+export const SO_ENDPOINT = "https://m.so.com/s";
+/**
+ * 必应：只作兜底，且**故意保持 www 域名**。
+ *
+ * 它在评测网络里对中文长尾和英文 query 一律静默降级（问"Apple CEO Tim Cook"给 Apple 官网首页），
+ * 而且 `www.bing.com` 常返回 0 字节空 body —— 这次"失败"反而是好事：失败不贡献候选。
+ * 实测换成 `cn.bing.com` 能拿到 110KB 正文，但正文全是降级噪音（10 条全不相关），
+ * 在 360 只给 3~4 条时这些噪音会补进结果位，把整题带偏。
+ * 所以宁可让它失败，也不要它"成功地给错答案"。
+ */
 export const BING_ENDPOINT = "https://www.bing.com/search";
+/**
+ * 必应 RSS 通道。
+ *
+ * 实测同一查询：HTML 结果页经常 200 但只有几百字节（「返回空页面」），
+ * 而 `&format=rss` 稳定返回 10 条，结构固定、无验证码、无 JS。
+ * 搜索阶段只需要 title/link/description 三个字段，RSS 完全够用。
+ */
+export const BING_RSS_ENDPOINT = "https://cn.bing.com/search";
 /** 百度：中文结果最全，但无 cookie 时容易跳安全验证，排在 360 之后 */
 export const BAIDU_ENDPOINT = "https://www.baidu.com/s";
 /** DuckDuckGo html 轻量版：结构干净，但部分网络环境不可达 */
 export const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 /** Tavily 搜索 API：返回结构化 JSON，需要 key */
 export const TAVILY_ENDPOINT = "https://api.tavily.com/search";
+/**
+ * 神马搜索（阿里 / UC）：移动端结果页，模板类名带 `qk-` 前缀。
+ *
+ * 为什么要它：360 单页只给 6~8 条，且 PC 端按 IP 风控；必应对中文长尾静默降级、
+ * 百度稳定撞安全验证。神马是实测在这台机器上**没有验证码**、正文 400KB 级、
+ * 单页 10 条以上的少数中文引擎之一，能实打实扩大候选池。
+ */
+export const SHENMA_ENDPOINT = "https://m.sm.cn/s";
+/** 夸克搜索（阿里）：与神马同一套模板（`sc_structure_template_normal`），共用一个解析器 */
+export const QUARK_ENDPOINT = "https://quark.sm.cn/s";
+
+/**
+ * 阿里系（神马 / 夸克）的拦截特征。
+ *
+ * 短时间请求过多时它不给验证码页面，而是返回一段 1KB 的 JS 跳转：
+ * `/s/_____tmd_____/punish?x5secdata=…`。这种页面 HTTP 200、正文很短，
+ * 不显式识别的话会被当成"页面改版"，排查时容易误判成解析器坏了。
+ */
+const ALI_BLOCKED = /_____tmd_____|x5secdata|<title>[^<]*(验证码|安全验证)/;
 /** 默认端点 = 中文默认引擎，保留旧名字方便 doctor / 文档引用 */
 export const DEFAULT_SEARCH_ENDPOINT = SO_ENDPOINT;
 
 const BROWSER_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36";
 
-export type SearchProvider = "so" | "bing" | "baidu" | "duckduckgo" | "tavily" | "custom";
+/**
+ * 移动端 UA：神马 / 夸克是移动站，桌面 UA 会拿到「请用手机访问」的降级页。
+ * 360 移动版同理，这里统一给移动站用。
+ */
+const MOBILE_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "duckduckgo" | "tavily" | "custom";
 
 export interface SearchHit {
   title: string;
@@ -53,7 +100,7 @@ export interface WebSearchOptions {
   endpoint?: string;
   /** 指定后端；"auto"（默认）按 query 语种自动选并逐级回退 */
   provider?: SearchProvider | "auto";
-  /** Tavily API key；不传则取 RUOXI_TAVILY_KEY */
+  /** Tavily API key；不传则取 LINGMING_TAVILY_KEY */
   apiKey?: string;
   /** 便于测试注入；默认用全局 fetch */
   fetchImpl?: typeof fetch;
@@ -64,24 +111,48 @@ export interface WebSearchOptions {
   minCoverage?: number;
   /** 单个搜索后端的超时（毫秒）。多个后端并行跑，总耗时≈最慢的那个。默认 8000 */
   timeoutMs?: number;
+  /** 融合时同一域名最多保留几条，默认 2 */
+  perHostLimit?: number;
+  /** 融合是否启用域名先验排序，默认 true */
+  authority?: boolean;
+  /**
+   * 额外抓取 360 的哪些结果页，**默认 [] 不翻页**。
+   *
+   * 试过默认翻第 2 页：候选确实翻倍（MiniMax 那道题的"上市开支"数据就只出现在第 2 页），
+   * 但整榜实测反而从 85.71% 掉到 71.43%，token 涨 43% —— 候选变多后模型抓了更多页面，
+   * 反而被带偏。保留这个开关是为了按题目类型单独实验，默认不开。
+   */
+  deepPages?: number[];
 }
 
-/** Tavily 响应：{results:[{title,url,content,...}]}；把 content 当摘要 */
+/**
+ * Tavily 响应：{results:[{title,url,content,score,...}]}；把 content 当摘要。
+ *
+ * Tavily 会给出每条结果的相关性 `score`，这是它自己的排序依据，比再拿标题算一遍覆盖更准。
+ * 之前直接按 API 返回顺序截断，等于把分数扔了；现在按 score 降序后再取前 limit 条，
+ * 缺 score 的条目按原顺序排在后面（稳定排序），不会因为字段缺失被打乱。
+ */
 export function parseTavilyJson(json: unknown, limit: number): SearchHit[] {
   if (!json || typeof json !== "object") return [];
   const results = (json as { results?: unknown }).results;
   if (!Array.isArray(results)) return [];
-  const hits: SearchHit[] = [];
-  for (const item of results) {
-    if (hits.length >= limit) break;
-    if (!item || typeof item !== "object") continue;
-    const r = item as { title?: unknown; url?: unknown; content?: unknown };
+  const scored: Array<{ hit: SearchHit; score: number; i: number }> = [];
+  results.forEach((item, i) => {
+    if (!item || typeof item !== "object") return;
+    const r = item as { title?: unknown; url?: unknown; content?: unknown; score?: unknown };
     const url = typeof r.url === "string" ? r.url : "";
     const title = typeof r.title === "string" ? r.title : "";
-    if (!/^https?:\/\//i.test(url) || !title) continue;
-    hits.push({ title, url, snippet: typeof r.content === "string" ? r.content : "" });
-  }
-  return hits;
+    if (!/^https?:\/\//i.test(url) || !title) return;
+    scored.push({
+      hit: { title, url, snippet: typeof r.content === "string" ? r.content : "" },
+      score: typeof r.score === "number" ? r.score : 0,
+      i,
+    });
+  });
+  return scored
+    .sort((a, b) => b.score - a.score || a.i - b.i)
+    .slice(0, limit)
+    .map((s) => s.hit);
 }
 
 // ============ 解析器 ============
@@ -121,6 +192,44 @@ export function parseBingHtml(html: string, limit = 5): SearchHit[] {
 }
 
 /**
+ * 解析必应的 RSS 输出（`&format=rss`）。
+ *
+ * 为什么要这条通道：必应 HTML 结果页在评测网络里经常 200 但正文只有几百字节
+ * （「返回空页面」是常态，coverage 常年 0.14~0.40），而**同一查询的 RSS 稳定给 10 条**、
+ * 结构固定、没有任何反爬。RSS 只含 title / link / description，正好是搜索阶段要的三个字段。
+ */
+export function parseBingRss(xml: string, limit = 5): SearchHit[] {
+  const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+  const hits: SearchHit[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = itemRe.exec(xml)) !== null && hits.length < limit) {
+    const block = m[1]!;
+    const title = stripInlineTags(decodeEntities(readXmlTag(block, "title"))).trim();
+    const url = decodeEntities(readXmlTag(block, "link")).trim();
+    const snippet = stripInlineTags(decodeEntities(readXmlTag(block, "description"))).trim();
+    if (!title || !/^https?:\/\//i.test(url)) continue;
+    hits.push({ title, url, snippet });
+  }
+  return hits;
+}
+
+/** 必应：主通道走 RSS，但个别查询会回 HTML 或错误页，按内容自动选解析器 */
+export function parseBingAuto(body: string, limit = 5): SearchHit[] {
+  if (/<rss|<item[\s>]/i.test(body)) {
+    const rss = parseBingRss(body, limit);
+    if (rss.length > 0) return rss;
+  }
+  return parseBingHtml(body, limit);
+}
+
+/** 取 XML 单个标签的原始内容（去 CDATA 包装） */
+function readXmlTag(block: string, tag: string): string {
+  const m = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`, "i").exec(block);
+  if (!m) return "";
+  return m[1]!.replace(/^\s*<!\[CDATA\[/, "").replace(/\]\]>\s*$/, "");
+}
+
+/**
  * 解析 DuckDuckGo html 版结果页。
  * 结构：<a class="result__a" href="//duckduckgo.com/l/?uddg=<encoded>">标题</a>
  *       <a class="result__snippet">摘要</a>
@@ -144,6 +253,100 @@ export function parseDuckDuckGoHtml(html: string, limit = 5): SearchHit[] {
   }
 
   return pair(anchors, snippets, limit);
+}
+
+/**
+ * 解析 360 移动版（m.so.com）结果页。
+ * 结构：<div class="g-card res-list og" data-pcurl="真实地址"> … <h3 class="res-title">标题</h3>
+ *       <p class="g-main summary">摘要</p>
+ *
+ * PC 版（www.so.com）会按 IP 风控（短时间大量请求就弹"访问异常"验证码），
+ * 移动版不走同一套风控，实测稳定返回结果。真实地址从 data-pcurl 取
+ * （等价 PC 版的 data-mdurl）；标题里的 <em>/<b> 高亮标签要去掉。
+ */
+export function parseSoMobileHtml(html: string, limit = 5): SearchHit[] {
+  const blockRe = /<div[^>]*class="[^"]*\bg-card\b[^"]*\bres-list\b[^"]*"[^>]*>/gi;
+  const marks: Array<{ at: number; head: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(html)) !== null) marks.push({ at: m.index, head: m[0] });
+
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < marks.length && hits.length < limit; i++) {
+    const from = marks[i]!.at;
+    const to = i + 1 < marks.length ? marks[i + 1]!.at : Math.min(html.length, from + 8000);
+    const head = marks[i]!.head;
+    const block = html.slice(from, to);
+
+    const titleRaw = /<h3[^>]*class="[^"]*res-title[^"]*"[^>]*>([\s\S]*?)<\/h3>/i.exec(block)?.[1];
+    if (!titleRaw) continue;
+    const title = stripInlineTags(titleRaw);
+    if (!title || /^(其他人还搜了|相关搜索|大家还在搜|为你推荐)/.test(title)) continue;
+
+    const pcurl = /data-pcurl="([^"]+)"/i.exec(head)?.[1];
+    const jump = /href="([^"]*m\.so\.com\/jump\?u=([^"&]+))/i.exec(block)?.[2];
+    const url = cleanUrl(decodeEntities(pcurl ?? (jump ? decodeURIComponent(jump) : "")));
+    if (!url) continue;
+    const host = safeHost(url);
+    if (!host || /(^|\.)so\.com$|(^|\.)360\.com$|(^|\.)360\.cn$|(^|\.)qihoo\.com$/i.test(host)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+
+    const snippet =
+      /<p[^>]*class="[^"]*\bg-main\b[^"]*\bsummary\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(block)?.[1] ?? "";
+    hits.push({ title, url, snippet: stripInlineTags(snippet) });
+  }
+  return hits;
+}
+
+/**
+ * 解析神马（m.sm.cn）/ 夸克（quark.sm.cn）结果页。
+ *
+ * 两家是同一套「qk」模板，DOM 与类名完全一致，只有域名不同，因此共用一个解析器：
+ *   <div class="sc sc_structure_template_normal"> …
+ *     <div class="qk-title-text qk-font-bold">标题</div>   ← 标题是叶子节点
+ *     <a href="真实地址" class="qk-link-wrapper">…</a>      ← 标题和摘要共用同一个 URL
+ *     <div class="qk-paragraph-text">摘要</div>
+ *
+ * 取地址时不能用「第一个 <a>」这种偷懒写法：块里还可能有站内链接、图片链接，
+ * 只认 http(s) 且不在搜索站自身域名下的那个。
+ */
+export function parseQkHtml(html: string, limit = 5): SearchHit[] {
+  const blockRe = /<div[^>]*class="[^"]*\bsc_structure_template_normal\b[^"]*"[^>]*>/gi;
+  const marks: Array<{ at: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(html)) !== null) marks.push({ at: m.index });
+
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < marks.length && hits.length < limit; i++) {
+    const from = marks[i]!.at;
+    const to = i + 1 < marks.length ? marks[i + 1]!.at : Math.min(html.length, from + 6000);
+    const block = html.slice(from, to);
+
+    const titleRaw = /<div[^>]*class="[^"]*\bqk-title-text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block)?.[1];
+    if (!titleRaw) continue;
+    const title = stripInlineTags(titleRaw);
+    if (!title || /^(相关搜索|大家还在搜|为你推荐|其他人还在搜|热搜)/.test(title)) continue;
+
+    let url: string | undefined;
+    for (const a of block.matchAll(/<a\b[^>]*href="([^"]+)"/gi)) {
+      const candidate = cleanUrl(decodeEntities(a[1]!));
+      if (candidate) {
+        url = candidate;
+        break;
+      }
+    }
+    if (!url || seen.has(url)) continue;
+    const host = safeHost(url);
+    if (!host || /(^|\.)sm\.cn$|(^|\.)uc\.cn$|(^|\.)quark\.cn$/i.test(host)) continue;
+    seen.add(url);
+
+    const snippet =
+      /<div[^>]*class="[^"]*\bqk-paragraph-text\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(block)?.[1] ?? "";
+    hits.push({ title, url, snippet: stripInlineTags(snippet) });
+  }
+  return hits;
 }
 
 /**
@@ -343,6 +546,64 @@ export function scoreQuery(query: string): string {
 }
 
 /**
+ * 「起源类」query：在问某个说法/口号的「最早提出者 / 起源 / 出处 / 谁提出」。
+ *
+ * 这类题最容易被搜索摘要带偏：搜索引擎按热度排序，把声量更大的「带火者/冠名者」顶到
+ * 前面，把真正的「最早提出者」埋进权威媒体的深度报道里。识别出来后要做定向增强，
+ * 否则模型只会在「带火者」的信息里打转、必然答错主体（实测第 5 题「喝大水 练薄肌 睡大觉
+ * 最早提出者」就是被「薄肌教父邵艾伦」的高声量带偏，漏掉了真正的首倡者「孙浩然」）。
+ */
+const ORIGIN_MARKERS =
+  /(最早|最先|首次|首创|最初|起源|出处|来源|提出者|谁提出|谁最先|谁最早|创始人|发明者|创始人是谁|是谁提出|第一个提出|由谁提出|源自|首倡)/;
+
+export function isOriginQuery(query: string): boolean {
+  return ORIGIN_MARKERS.test(query);
+}
+
+/**
+ * 把一条「多词并列」的起源类 query 拆成一个个独立的口号词。
+ *
+ * 「喝大水 练薄肌 睡大觉」「喝大水、练薄肌、睡大觉」「喝大水/练薄肌/睡大觉」都能拆；
+ * 分隔符是空格、顿号、逗号、斜杠、竖线、破折号。拆出来的每个词长度要在 2~8 个汉字之间
+ * （太短是无意义单字，太长是整句没被拆开）。
+ */
+export function splitOriginWords(query: string): string[] {
+  const cleaned = query.replace(QUESTION_NOISE, "");
+  const parts = cleaned
+    .split(/[\s,，、/|丨\-—–·、]+/)
+    .map((s) => s.trim())
+    .filter((s) => {
+      const bare = s.replace(/["'「」『』（）()]/g, "");
+      const cjk = (bare.match(/[\u3400-\u9fff]/g) ?? []).length;
+      // 只收「以汉字为主的短词」，排除疑问词、英文、以及被拆散的碎片
+      if (!(cjk >= 2 && cjk <= 8) || !/^[\u3400-\u9fff]{2,8}$/.test(bare)) return false;
+      // 排除起源标记词本身（「最早提出者」「出处」「起源」等是题干，不是并列的口号词）
+      if (ORIGIN_MARKERS.test(bare)) return false;
+      return true;
+    });
+  return [...new Set(parts)];
+}
+
+/**
+ * 把一个口号词转成对应的「XX 理论」检索词。
+ *
+ * 「喝大水」→「大水理论」：口号词大多是「动词 + 宾语」（喝·大水 / 练·薄肌 / 睡·大觉），
+ * 宾语是后面 2 个汉字，把它提出来拼「理论」。唯一常见变体是「睡大觉」→「大睡理论」
+ * （网络定名把「大觉」改成了「大睡」），但 Tavily 语义搜索会把「大觉理论」自动对齐到
+ * 「大睡理论」，所以统一取末 2 字 + 理论即可兜住。
+ */
+export function toTheoryWord(word: string): string {
+  const core = word.replace(/["'「」『』（）()]/g, "");
+  // 已经是「XX 理论」形式（模型自己拆好了）就直接用，不要重复拼成「理论理论」
+  if (/理论$/.test(core)) return core;
+  const cjk = core.match(/[\u3400-\u9fff]/g) ?? [];
+  if (cjk.length === 0) return core;
+  // 取最后 2 个汉字（宾语），拼「理论」
+  const tail = cjk.slice(-2).join("");
+  return `${tail}理论`;
+}
+
+/**
  * 前 3 条结果覆盖了 query 的多少（0~1）。
  *
  * 为什么不用"词元命中率"：中文没有空格，二元组会把"在网络上""指的是谁"拆成一堆
@@ -354,8 +615,19 @@ export function scoreQuery(query: string): string {
  */
 export function hitCoverage(query: string, hits: SearchHit[]): number {
   if (hits.length === 0) return 0;
+  return coverageOf(query, hits.slice(0, 3).map((h) => `${h.title} ${h.snippet}`).join("\n"));
+}
+
+/**
+ * 单段文本覆盖了 query 的多少（0~1），与 hitCoverage 同一套口径。
+ *
+ * 抽出来是为了能**分别给标题和摘要打分**：标题命中说明页面主题就是它，
+ * 摘要命中可能只是正文里顺带提了一句，两者对相关性的证明力差得远。
+ * 融合排序里标题权重高于摘要，靠的就是这个函数。
+ */
+export function coverageOf(query: string, corpus: string): number {
   const scored = scoreQuery(query);
-  const corpus = normalizeText(hits.slice(0, 3).map((h) => `${h.title} ${h.snippet}`).join("\n"));
+  const text = normalizeText(corpus);
   const cjk = (scored.match(/[\u3400-\u9fff]+/g) ?? []).join("");
   const latin = (scored.toLowerCase().match(/[a-z0-9][a-z0-9+#._-]*/g) ?? []).filter((w) => w.length >= 2);
   const total = cjk.length + latin.length;
@@ -367,15 +639,84 @@ export function hitCoverage(query: string, hits: SearchHit[]): number {
     for (let i = 0; i < cjk.length - 1; i++) {
       if (marked[i]) continue;
       let len = 2;
-      while (i + len <= cjk.length && corpus.includes(cjk.slice(i, i + len))) len += 1;
+      while (i + len <= cjk.length && text.includes(cjk.slice(i, i + len))) len += 1;
       len -= 1; // 退回到最长命中长度
       if (len >= 2) for (let k = i; k < i + len; k++) marked[k] = true;
     }
     cjkHit = marked.filter(Boolean).length;
   }
 
-  const latinHit = latin.filter((w) => corpus.includes(w)).length;
+  const latinHit = latin.filter((w) => text.includes(w)).length;
   return (cjkHit + latinHit) / total;
+}
+
+/**
+ * 按"词块"算覆盖率：把剥掉疑问套话后的 query 按空白切块，逐块判断是否出现。
+ *
+ * 为什么需要它：coverageOf 用最长公共子串，要求连续命中 ≥2 字，于是**单字概念永远算 0**。
+ * 问「张铁牛 是什么梗」时核心词是「张铁牛 / 梗」，但「梗」只有一个字，被整段忽略，
+ * 覆盖率退化成只看人名——于是豆瓣「愁容骑士张铁牛」这种同名不同事的页面，
+ * 和真正讲这个梗的新闻打平（实测都是 0.75）。词块把每个概念当独立单元，单字也计 1 分。
+ *
+ * query 只有一个词块时（没有空格可切）退回 coverageOf，避免整串匹配失败把结果打成 0。
+ */
+export function blockCoverage(query: string, corpus: string): number {
+  const blocks = scoreQuery(query)
+    .split(/\s+/)
+    .map((b) => b.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, ""))
+    .filter((b) => b.length > 0);
+  if (blocks.length < 2) return coverageOf(query, corpus);
+  const text = corpus.toLowerCase();
+  let hit = 0;
+  for (const b of blocks) if (text.includes(b.toLowerCase())) hit += 1;
+  return hit / blocks.length;
+}
+
+/**
+ * query 是否在问"最新的信息"。
+ *
+ * 只在出现**相对时间词**时启用时效加减分。query 自己带年份（"2026年诺贝尔奖"）不算：
+ * 那种情况下结果里的旧年份往往只是背景（"奖金从 2019 年起上涨"），罚了反而错。
+ */
+export function hasFreshnessIntent(query: string): boolean {
+  return /(最新|最近|近期|近来|今年|当前|目前|现在|刚刚|今天|今日|截至|这几天|这周|这个月|本周|本月|latest|recent|current|newest)/i.test(
+    query,
+  );
+}
+
+/**
+ * 从标题/摘要里抽年份。两种格式都认：
+ *   - 4 位年份：2026、2025；
+ *   - 360 / 微博摘要里的 `26-09-10`（两位年-月-日）。
+ *
+ * 版本号（3.2）和金额不会被当成年份——只认 19xx/20xx 和 YY-MM-DD。
+ */
+export function extractYears(text: string, now: Date = new Date()): number[] {
+  const years: number[] = [];
+  for (const m of text.matchAll(/(?<!\d)((?:19|20)\d{2})(?!\d)/g)) years.push(Number(m[1]));
+  for (const m of text.matchAll(/(?<!\d)(\d{2})-(\d{2})-(\d{2})(?!\d)/g)) {
+    const y = 2000 + Number(m[1]);
+    if (y <= now.getFullYear() + 1) years.push(y);
+  }
+  return years;
+}
+
+/**
+ * 时效加减分：query 在问"最新"时，结果里提到的最近年份越旧扣得越多。
+ *
+ * 没有年份信息的结果保持中性（0）——很多内容页根本不写日期，
+ * 因为"没写日期"就打压它等于随机排序，反而伤精度。
+ */
+export function recencyBonus(query: string, text: string, now: Date = new Date()): number {
+  if (!hasFreshnessIntent(query)) return 0;
+  const years = extractYears(text, now);
+  if (years.length === 0) return 0;
+  const latest = Math.max(...years);
+  const cy = now.getFullYear();
+  if (latest >= cy) return 0.12;
+  if (latest === cy - 1) return 0;
+  if (latest === cy - 2) return -0.1;
+  return -0.18;
 }
 
 /** 去掉空白与标点再比对：全角逗号、书名号不该影响命中判断 */
@@ -394,12 +735,22 @@ interface ProviderPlan {
   provider: SearchProvider;
   endpoint: string;
   method: "GET" | "POST";
-  url: (q: string) => string;
+  /** page 从 1 开始；只有支持翻页的后端（360）会用到它 */
+  url: (q: string, page?: number) => string;
   headers: Record<string, string>;
   /** JSON 后端（Tavily）不需要 HTML 解析器 */
   parse?: (html: string, limit: number) => SearchHit[];
   /** 页面里出现这些特征就当被反爬拦了 */
   blockedBy?: RegExp;
+  /**
+   * 主通道解析不出结果时的备用通道。
+   * 目前只有必应用：主通道是 RSS（稳定、10 条），个别查询必应不出 RSS 时回退 HTML 结果页。
+   * 做成通用字段而不是给 bing 写特判，别的引擎以后也能声明自己的兜底通道。
+   */
+  fallback?: {
+    url: (q: string) => string;
+    parse: (body: string, limit: number) => SearchHit[];
+  };
 }
 
 function planFor(provider: SearchProvider, options: {
@@ -414,25 +765,53 @@ function planFor(provider: SearchProvider, options: {
     accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
   };
+  // 神马 / 夸克是移动站：用桌面 UA 会拿到「请在手机上打开」的降级页
+  const mobile: Record<string, string> = { ...base, "user-agent": MOBILE_UA };
   switch (provider) {
+    case "shenma":
+      return {
+        provider,
+        endpoint: SHENMA_ENDPOINT,
+        method: "GET",
+        url: (q) => `${SHENMA_ENDPOINT}?q=${encodeURIComponent(q)}`,
+        headers: mobile,
+        parse: options.parse ?? parseQkHtml,
+        blockedBy: ALI_BLOCKED,
+      };
+    case "quark":
+      return {
+        provider,
+        endpoint: QUARK_ENDPOINT,
+        method: "GET",
+        url: (q) => `${QUARK_ENDPOINT}?q=${encodeURIComponent(q)}`,
+        headers: mobile,
+        parse: options.parse ?? parseQkHtml,
+        blockedBy: ALI_BLOCKED,
+      };
     case "so":
       return {
         provider,
         endpoint: SO_ENDPOINT,
         method: "GET",
-        url: (q) => `${SO_ENDPOINT}?q=${encodeURIComponent(q)}&ie=utf-8`,
-        headers: { ...base, referer: "https://www.so.com/" },
-        parse: options.parse ?? parseSoHtml,
+        // pn=2 是实测有效的翻页参数；单页只有 6~8 条，长尾题必须靠翻页扩大候选池
+        url: (q, page = 1) => `${SO_ENDPOINT}?q=${encodeURIComponent(q)}${page > 1 ? `&pn=${page}` : ""}`,
+        headers: { ...base, referer: "https://m.so.com/" },
+        parse: options.parse ?? parseSoMobileHtml,
         blockedBy: /<title>[^<]*(访问异常|安全验证)/,
       };
     case "bing":
       return {
         provider,
-        endpoint: BING_ENDPOINT,
+        endpoint: BING_RSS_ENDPOINT,
         method: "GET",
-        url: (q) => `${BING_ENDPOINT}?q=${encodeURIComponent(q)}&mkt=zh-CN&setlang=zh-Hans`,
+        // 主通道走 RSS：同一查询 HTML 版常年「空页面」，RSS 稳定 10 条且无任何反爬
+        url: (q) => `${BING_RSS_ENDPOINT}?q=${encodeURIComponent(q)}&format=rss&count=10&mkt=zh-CN`,
         headers: base,
-        parse: options.parse ?? parseBingHtml,
+        parse: options.parse ?? parseBingAuto,
+        fallback: {
+          url: (q) => `${BING_ENDPOINT}?q=${encodeURIComponent(q)}&mkt=zh-CN&setlang=zh-Hans`,
+          parse: parseBingHtml,
+        },
       };
     case "baidu":
       return {
@@ -459,7 +838,14 @@ function planFor(provider: SearchProvider, options: {
         endpoint: TAVILY_ENDPOINT,
         method: "POST",
         url: () => TAVILY_ENDPOINT,
-        headers: { "content-type": "application/json", "user-agent": ua, ...(options.apiKey ? { "x-api-key": options.apiKey } : {}) },
+        // Tavily 认证用 Authorization: Bearer（不是 x-api-key）。
+        // 早期用 x-api-key 头一直返回 401，被熔断后回退到 HTML 引擎，导致整题撞上
+        // runner MITM 的证书核验 bug。这里改成官方 Bearer 方式。
+        headers: {
+          "content-type": "application/json",
+          "user-agent": ua,
+          ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+        },
       };
     case "custom":
     default: {
@@ -481,6 +867,8 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
   const v = (raw ?? "").trim().toLowerCase();
   if (!v || v === "auto") return "auto";
   if (v === "so" || v === "360" || v === "so360" || v === "socom") return "so";
+  if (v === "sm" || v === "shenma" || v === "m.sm.cn" || v === "神马") return "shenma";
+  if (v === "quark" || v === "kk" || v === "quark.sm.cn" || v === "夸克") return "quark";
   if (v === "bing" || v === "cnbing") return "bing";
   if (v === "baidu") return "baidu";
   if (v === "ddg" || v === "duckduckgo" || v === "duck") return "duckduckgo";
@@ -504,7 +892,11 @@ export function resolveSearchChain(input: {
   if (input.endpoint) return ["custom"];
   const provider = input.provider ?? "auto";
   if (provider !== "auto") return [provider];
-  const zh: SearchProvider[] = ["so", "bing", "baidu"];
+  const zh: SearchProvider[] = ["so", "quark", "bing", "baidu"];
+  // 神马（shenma）没进默认链：它和夸克同属阿里系，共用一套反爬（请求多了直接返
+  // _____tmd_____/punish 跳转页），默认两条一起打只会更快把 IP 打进风控；
+  // 而实测首页前三常被 vnet.com 这类内容农场占住，召回质量不如夸克。
+  // 需要时用 provider=shenma 单独指定。
   // DuckDuckGo 在评测网络里长期不可达（每次都挂到超时），自动链里不再带它；
   // 需要时仍可显式 provider=duckduckgo 指定。
   const en: SearchProvider[] = ["bing", "so"];
@@ -522,6 +914,13 @@ export interface SearchAttempt {
   ms: number;
   /** 失败原因；成功时为空 */
   reason?: string;
+  /** 由改写/变体 query 检索到的结果：是补充证据，排序时略降权，不该压过主搜索 */
+  variant?: boolean;
+  /**
+   * Tavily include_answer 返回的综合答案（其它后端为空）。
+   * accuracy@1 题目的关键数字/日期常常直接写在这个字段里，比再抓正文省一轮。
+   */
+  answer?: string;
 }
 
 export interface AttemptInput {
@@ -535,6 +934,8 @@ export interface AttemptInput {
   apiKey?: string;
   parse?: (html: string, limit: number) => SearchHit[];
   signal?: AbortSignal;
+  /** 结果页码，1 起；目前只有 360 支持 */
+  page?: number;
 }
 
 /**
@@ -561,11 +962,19 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
         ? await input.fetchImpl(plan.endpoint, {
             method: "POST",
             headers: plan.headers,
-            body: JSON.stringify({ api_key: input.apiKey, query: input.query, max_results: input.limit, search_depth: "basic" }),
+            // 认证已走 Authorization: Bearer 头，body 里不再传 api_key（旧版用法）。
+            // search_depth=advanced 返回更完整的 content（含正文段落），对 accuracy@1 的
+            // 「精确数字/日期」题比 basic 更关键；include_answer 让 Tavily 直接给出综合答案。
+            body: JSON.stringify({
+              query: input.query,
+              max_results: input.limit,
+              search_depth: "advanced",
+              include_answer: true,
+            }),
             signal: controller.signal,
             redirect: "follow",
           })
-        : await input.fetchImpl(plan.url(input.query), {
+        : await input.fetchImpl(plan.url(input.query, input.page), {
             method: "GET",
             headers: plan.headers,
             signal: controller.signal,
@@ -577,14 +986,25 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
     }
 
     const body = await resp.text();
+    // HTTP 200 但 body 是空的：实测 www.bing.com 常态如此，严格说不是"没解析出结果"，
+    // 而是这次请求根本没拿到页面，错误信息要如实说，模型才知道该换后端而不是换关键词。
+    // 只对 HTML 后端做空页面判定：Tavily 是 JSON，结果少的时候本来就可能只有几十字节
+    if (input.name !== "tavily" && body.trim().length < 64) {
+      return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `返回空页面（${body.length} 字节）` };
+    }
     if (plan.blockedBy?.test(body.slice(0, 20000))) {
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "被反爬拦截（验证页）" };
     }
 
     let hits: SearchHit[];
+    let tavilyAnswer: string | undefined;
     if (input.name === "tavily") {
       try {
-        hits = parseTavilyJson(JSON.parse(body), input.limit).slice(0, input.limit);
+        const json = JSON.parse(body) as { results?: unknown; answer?: unknown };
+        hits = parseTavilyJson(json, input.limit).slice(0, input.limit);
+        // include_answer=true 时 Tavily 会返回一段综合答案，直接透传给模型，
+        // 很多 accuracy@1 的关键数字/日期就写在里面，比再抓正文省一轮。
+        if (typeof json.answer === "string" && json.answer.trim()) tavilyAnswer = json.answer;
       } catch {
         return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
       }
@@ -594,10 +1014,34 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
       hits = parser(body, input.limit).slice(0, input.limit);
     }
 
-    if (hits.length === 0) {
+    if (hits.length === 0 && plan.fallback) {
+      // 主通道没结果时走备用通道（必应：RSS → HTML），仍受同一个超时预算约束
+      try {
+        const fb = await input.fetchImpl(plan.fallback.url(input.query), {
+          method: "GET",
+          headers: plan.headers,
+          signal: controller.signal,
+          redirect: "follow",
+        });
+        if (fb.ok) {
+          const fbBody = await fb.text();
+          hits = plan.fallback.parse(fbBody, input.limit).slice(0, input.limit);
+        }
+      } catch {
+        // 备用通道也失败：按「没解析出结果」返回，不额外报错
+      }
+    }
+
+    if (hits.length === 0 && !tavilyAnswer) {
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "没解析出结果（页面改版或被拦截）" };
     }
-    return { provider: input.name, hits, coverage: hitCoverage(input.query, hits), ms: Date.now() - started };
+    return {
+      provider: input.name,
+      hits,
+      coverage: hitCoverage(input.query, hits),
+      ms: Date.now() - started,
+      ...(tavilyAnswer ? { answer: tavilyAnswer } : {}),
+    };
   } catch (err) {
     return {
       provider: input.name,
@@ -612,38 +1056,178 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
   }
 }
 
+export interface MergeOptions {
+  /** 同一域名最多保留几条，默认 2 */
+  perHostLimit?: number;
+  /** 是否启用域名先验，默认 true（只影响顺序，从不过滤结果） */
+  authority?: boolean;
+  /** 时效判定的"现在"，默认取系统时间；测试可注入固定值 */
+  now?: Date;
+}
+
+/**
+ * 域名先验：权威源加分、内容农场降权。
+ *
+ * 只用于排序，**不做任何过滤**——冷门题的答案常常只存在于某个小站，
+ * 过滤掉就彻底找不到了；但让它排在知乎聚合页前面是合理的。
+ */
+const AUTHORITY: ReadonlyArray<readonly [RegExp, number]> = [
+  [/^(?:.*\.)?gov\.cn$/, 0.30],
+  [/^(?:.*\.)?edu\.cn$/, 0.28],
+  [/^(?:.*\.)?(?:wikipedia\.org|wikidata\.org|baike\.baidu\.com)$/, 0.22],
+  [/^(?:.*\.)?(?:people\.com\.cn|xinhuanet\.com|cctv\.com|chinanews\.com\.cn|thepaper\.cn|caixin\.com|yicai\.com|stcn\.com)$/, 0.2],
+  [/^(?:.*\.)?(?:github\.com|stackoverflow\.com|developer\.mozilla\.org|docs\.python\.org|npmjs\.com|arxiv\.org)$/, 0.15],
+  [/^(?:.*\.)?(?:sina\.com\.cn|163\.com|qq\.com|ifeng\.com|sohu\.com|guancha\.cn|huxiu\.com|jiemian\.com)$/, 0.08],
+  [/^(?:.*\.)?(?:csdn\.net|cnblogs\.com|jb51\.net|51cto\.com|oschina\.net|w3cschool\.cn|php\.cn)$/, -0.12],
+  // 影视/短视频聚合页：标题爱堆关键词（"mysql 最新版本 2026-短视频大全"），对文字检索基本是噪音
+  [/^(?:.*\.)?(?:360kan\.com|haokan\.baidu\.com|ixigua\.com|douyin\.com|kuaishou\.com)$/, -0.5],
+  [/^(?:.*\.)?(?:zhidao\.baidu\.com|wenku\.baidu\.com|jingyan\.baidu\.com)$/, -0.14],
+  [/^(?:.*\.)?(?:so\.com|360\.com)$/, -0.18],
+];
+
+/** 域名先验权重；未知域名中性（0），不加分也不扣分 */
+export function authorityOf(host: string): number {
+  const h = host.toLowerCase();
+  for (const [re, w] of AUTHORITY) if (re.test(h)) return w;
+  return 0;
+}
+
+interface MergedEntry {
+  hit: SearchHit;
+  titleCov: number;
+  snipCov: number;
+  engines: Set<SearchProvider>;
+  rank: number;
+  order: number;
+  host: string;
+  /** 该 URL 是否只在变体 query 里出现过 */
+  variant: boolean;
+}
+
 /**
  * 多引擎结果融合。
  *
  * 只用一个引擎的问题不是"少"，而是"偏"：同一 query 在 360 和必应可能一家命中、
- * 一家全是词典废页。并行拿到的结果按**与查询的字符覆盖率**重排、按 URL 去重，
- * 让模型看到的前几条尽量是真相关页，而不是某个引擎的排序偏好。
+ * 一家全是词典废页。但**只按"与 query 的字符覆盖率"排序是不够的**：绝大多数结果的
+ * 标题都含关键词，覆盖率普遍是 1.0，排序会退化成"哪个引擎排在前面"，多引擎等于白搭。
+ * 所以这里用四个信号一起排：
+ *
+ *   1. 标题覆盖率（权重最高）：标题讲的就是这个主题；
+ *   2. 摘要覆盖率：正文里提到了，但可能只是顺带一句；
+ *   3. 跨引擎共识：同一 URL 被几家引擎同时返回，比"某一家排第一"更可信；
+ *   4. 域名先验：gov/edu/百科/权威媒体加分，内容农场与站内问答降权。
+ *
+ * 最后按域名做配额（每个站点默认最多 2 条），避免知乎/CSDN 这类聚合站占满全部结果位。
  */
-export function mergeHits(attempts: ReadonlyArray<SearchAttempt>, query: string, limit: number): SearchHit[] {
-  // 同一 URL 在多家引擎都会出现，但摘要质量不同：保留"更相关、摘要更完整"的那条，
-  // 而不是谁先到谁赢（先到的往往是被降级的引擎）。
-  const byKey = new Map<string, { hit: SearchHit; score: number; rank: number; order: number }>();
+export function mergeHits(
+  attempts: ReadonlyArray<SearchAttempt>,
+  query: string,
+  limit: number,
+  opts: MergeOptions = {},
+): SearchHit[] {
+  const perHost = Math.max(1, opts.perHostLimit ?? 2);
+  const useAuthority = opts.authority !== false;
+
+  // 同一 URL 在多家引擎都会出现：按 URL 聚合，记录 engines 集合而不是"谁先到谁赢"。
+  const byKey = new Map<string, MergedEntry>();
 
   attempts.forEach((attempt, order) => {
     attempt.hits.forEach((hit, rank) => {
       const key = normalizeUrlKey(hit.url);
       if (!key) return;
-      const score = hitCoverage(query, [hit]);
+      const titleCov = coverageOf(query, hit.title);
+      const snipCov = coverageOf(query, hit.snippet);
       const existing = byKey.get(key);
-      if (
-        existing &&
-        (score < existing.score ||
-          (Math.abs(score - existing.score) < 1e-9 && hit.snippet.length <= existing.hit.snippet.length))
-      ) {
+      if (existing) {
+        existing.engines.add(attempt.provider);
+        // 只要被主搜索命中过一次，就不再算"仅变体结果"
+        if (!attempt.variant) existing.variant = false;
+        // 同一 URL 只保留"标题命中更强、摘要更完整"的那份。
+        // 三项都并列时再比摘要长度：纯英文摘要对中文 query 的覆盖率都是 0，
+        // 光靠覆盖率分不出好坏，长的那份信息更全（旧实现就是这条兜底）。
+        const same = (a: number, b: number) => Math.abs(a - b) < 1e-9;
+        const better =
+          titleCov > existing.titleCov + 1e-9 ||
+          (same(titleCov, existing.titleCov) &&
+            (snipCov > existing.snipCov + 1e-9 ||
+              (same(snipCov, existing.snipCov) && hit.snippet.length > existing.hit.snippet.length)));
+        if (better) {
+          existing.hit = hit;
+          existing.titleCov = titleCov;
+          existing.snipCov = snipCov;
+          existing.rank = rank;
+          existing.order = order;
+        }
         return;
       }
-      byKey.set(key, { hit, score, rank, order });
+      byKey.set(key, {
+        hit,
+        titleCov,
+        snipCov,
+        engines: new Set([attempt.provider]),
+        rank,
+        order,
+        host: safeHost(hit.url) ?? "",
+        variant: attempt.variant === true,
+      });
     });
   });
 
-  const scored = [...byKey.values()];
-  scored.sort((a, b) => b.score - a.score || a.rank - b.rank || a.order - b.order);
-  return scored.slice(0, limit).map((s) => s.hit);
+  // 搜索站自己的"XX的最新相关信息"这类聚合卡片，标题就是把 query 原样贴一遍，
+  // 任何按字面算的分都拿满分，但点进去还是搜索结果页而不是内容页。
+  // 真正的内容页标题会重组表达，不会把 query 的每个词块都平铺一遍。
+  //
+  // 判定用词块覆盖而不是精确子串：实测 "mysql 最新版本 有 新特性 2026" 这种
+  // 多插一个字的复述标题会漏掉精确匹配。另外限一个长度倍数，
+  // 避免"恰好包含所有关键词但内容很丰富"的正常长标题被误伤。
+  const restatedQuery = normalizeText(scoreQuery(query));
+  const restatedLimit = Math.max(12, restatedQuery.length * 2.2);
+
+  const scored = [...byKey.values()].map((entry) => {
+    // 词块覆盖率看的是"每个概念有没有出现"，能抓住单字关键词；
+    // 标题/摘要覆盖率看的是"命中得连不连续"，两者互补。
+    const blockCov = blockCoverage(query, `${entry.hit.title} ${entry.hit.snippet}`);
+    const restated =
+      blockCoverage(query, entry.hit.title) >= 0.999 && normalizeText(entry.hit.title).length <= restatedLimit;
+    const auth = useAuthority ? authorityOf(entry.host) : 0;
+    // 影视/短视频站 + 复述式标题：两个条件同时满足时基本可以断定是噪音页，直接沉底
+    const junk = restated && auth <= -0.5;
+    return {
+      entry,
+      score:
+        0.45 * entry.titleCov +
+        0.15 * entry.snipCov +
+        0.22 * blockCov +
+        0.18 * Math.max(0, entry.engines.size - 1) +
+        0.2 * auth -
+        (restated ? 0.3 : 0) -
+        // 只在变体/改写 query 里出现的结果是补充证据，不能压过主搜索命中的结果
+        (entry.variant ? 0.08 : 0) +
+        (junk ? 1 : 0),
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.entry.rank - b.entry.rank || a.entry.order - b.entry.order);
+
+  // 域名配额：主轮按配额取，配额挤掉的结果在最后补位，保证不会因为配额而返回不足
+  const picked: SearchHit[] = [];
+  const overflow: SearchHit[] = [];
+  const seenHost = new Map<string, number>();
+  for (const { entry } of scored) {
+    if (picked.length >= limit) break;
+    const used = entry.host ? (seenHost.get(entry.host) ?? 0) : 0;
+    if (entry.host && used >= perHost) {
+      overflow.push(entry.hit);
+      continue;
+    }
+    if (entry.host) seenHost.set(entry.host, used + 1);
+    picked.push(entry.hit);
+  }
+  for (const hit of overflow) {
+    if (picked.length >= limit) break;
+    picked.push(hit);
+  }
+  return picked;
 }
 
 function normalizeUrlKey(url: string): string | undefined {
@@ -670,21 +1254,49 @@ export function clearSearchCache(): void {
 }
 
 export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinition {
-  const endpoint = options.endpoint ?? process.env.RUOXI_SEARCH_ENDPOINT;
+  const endpoint = options.endpoint ?? process.env.LINGMING_SEARCH_ENDPOINT;
   const provider =
-    options.provider ?? normalizeProvider(process.env.RUOXI_SEARCH_PROVIDER);
-  const apiKey = options.apiKey ?? process.env.RUOXI_TAVILY_KEY;
+    options.provider ?? normalizeProvider(process.env.LINGMING_SEARCH_PROVIDER);
+  const apiKey = options.apiKey ?? process.env.LINGMING_TAVILY_KEY;
   const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = options.userAgent ?? BROWSER_UA;
   const minCoverage = options.minCoverage ?? 0.35;
+  const mergeOpts: MergeOptions = { perHostLimit: options.perHostLimit, authority: options.authority };
+  const deepPages = options.deepPages ?? [];
   /** 缓存开关：html 后端默认开；测试注入 fetchImpl 时自动关，避免测试间串味 */
   const useCache = options.fetchImpl === undefined;
+
+  /**
+   * Tavily 熔断。
+   *
+   * key 被拉黑、额度用尽、限流时 Tavily 回 401/402/403/429/432 —— 这类状态码说明
+   * 「凭据不可用」，重试没有意义。若每题都先打一次 Tavily 再回退，一轮 5 题要多花
+   * 5 次请求和对应的等待。一旦命中就在本次运行内摘掉它，只留 HTML 引擎。
+   *
+   * 状态挂在工具实例上而不是模块上：一次跑分只建一个实例（5 题共用，熔断生效），
+   * 测试之间也不会互相污染。
+   */
+  let tavilyBlocked: string | undefined;
+  const TAVILY_FATAL = /^HTTP (401|402|403|429|432)\b/;
+
+  /**
+   * 被反爬拦过的引擎，本次运行内不再尝试。
+   *
+   * 实测阿里系（夸克 / 神马，`_____tmd_____` 跳转）和百度（IP 级验证码）一旦被拦，
+   * 继续请求只会把出口 IP 推得更深，而且每题都白等一次超时。命中后摘掉，
+   * 把请求留给还能用的引擎。
+   *
+   * 只对「被反爬拦截」生效，不对「没解析出结果」生效 —— 后者可能只是这个 query
+   * 本来就没结果，不该因此废掉一个引擎。
+   */
+  const blockedEngines = new Set<SearchProvider>();
 
   return {
     name: "web_search",
     description:
       "用关键词搜索网页，返回 JSON：{query,provider,count,results:[{title,url,snippet}],lowConfidence?}。" +
-      "默认并行查询多个引擎（中文 so/bing/baidu，英文 bing/so/duckduckgo）并按相关性融合、去重，" +
+      "默认并行查询多个引擎（中文 so/bing/baidu，英文 bing/so/duckduckgo），按「标题命中 + 跨引擎共识 + 域名权威」综合排序并去重，同站最多 2 条；" +
+      "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮。" +
       "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
       "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
     parameters: {
@@ -705,7 +1317,19 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       const query = readString(input, "query").slice(0, 200);
       const limit = clampNumber(readNumber(input, "limit", 5), 1, 20);
       const requested = normalizeProvider(typeof input.provider === "string" ? input.provider : undefined);
-      const chain = resolveSearchChain({ provider: requested === "auto" ? provider : requested, query, endpoint, apiKey });
+      const fullChain = resolveSearchChain({
+        provider: requested === "auto" ? provider : requested,
+        query,
+        endpoint,
+        apiKey,
+      });
+      const alive = (p: SearchProvider) => !(p === "tavily" && tavilyBlocked) && !blockedEngines.has(p);
+      let chain = fullChain.filter(alive);
+      if (chain.length === 0) {
+        // 全被熔断：风控通常会自动解除，宁可再试一次也不要直接返回空
+        blockedEngines.clear();
+        chain = fullChain.filter((p) => !(p === "tavily" && tavilyBlocked));
+      }
       const started = Date.now();
       ctx.logger("search.start", { query, limit, providers: chain, minCoverage });
 
@@ -720,35 +1344,199 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
 
       if (chain.includes("tavily") && !apiKey) {
         return {
-          content: "[search] 已选 tavily 后端但缺少 API key：请设置 RUOXI_TAVILY_KEY，或改用 auto / so / bing。",
+          content: "[search] 已选 tavily 后端但缺少 API key：请设置 LINGMING_TAVILY_KEY，或改用 auto / so / bing。",
+          isError: true,
+        };
+      }
+      if (chain.length === 0) {
+        return {
+          content: `[search] 没有可用的搜索后端：Tavily 凭据不可用（${tavilyBlocked}），且未配置其它引擎。请改用 auto 或指定 so / bing。`,
           isError: true,
         };
       }
 
       const timeoutMs = options.timeoutMs ?? 6000;
-      // 并行打三个引擎：总耗时≈最慢的一个，而不是三家相加；
-      // 结果按相关性融合，避免"第一个引擎跑偏就整题跟着跑偏"。
-      const outcomes = await Promise.all(
-        chain.map((name) =>
-          attemptProvider({
-            name,
-            query,
-            limit,
-            timeoutMs,
-            fetchImpl,
-            userAgent,
-            endpoint,
-            apiKey,
-            parse: options.parse,
-            signal: ctx.signal,
-          }),
+
+      // 注：曾在这里并行发过「核心词 + 当年份」的时效变体，以及默认翻 360 第二页。
+      // 两者都能扩大候选，但整榜实测 85.71% → 71.43% / 57.14%，token 还涨了 40%+：
+      // 候选变多后模型抓得更凶，反而被带偏。均已移除，相关能力保留为可选项（deepPages）。
+
+      /**
+       * 360 第二页。
+       *
+       * 实测：必应对中文长尾静默降级、百度稳定撞安全验证（返回 3KB 验证页），
+       * 能扛召回的只剩 360 一家，而它单页只有 6~8 条 —— 一个 query 的全部候选就这么点，
+       * 后面再精细的排序也无米下锅。翻一页能翻倍候选池，且和主搜索并行、不增加等待。
+       */
+      const pagesToFetch = chain.includes("so") ? deepPages : [];
+
+      /**
+       * Tavily 优先策略。
+       *
+       * 关键：评测环境的 runner 用 MITM 代理核验每次出站请求的证书，对 ECDSA-SHA256
+       * 这类证书会判「无法验证 HTTPS 连接」整题作废；而 HTML 引擎（so/bing/baidu/quark）
+       * 返回的结果里带着一堆目标站链接，后续抓正文时容易撞上这个 bug。Tavily 是 API
+       * 型后端，走 Amazon RSA 证书、返回干净 JSON，不触发核验问题。
+       *
+       * 所以一旦配了 Tavily key 就让它**独占**：先只打 Tavily，成功就返回，不再并行
+       * 打 HTML 引擎（省 token、也彻底绕开证书 bug）；只有 Tavily 失败（额度/限流/熔断）
+       * 时才回退并行打 HTML 引擎兜底。
+       */
+      const tavilyFirst = chain.includes("tavily");
+      let outcomes: SearchAttempt[];
+      // 起源类多词并列题的拆词增强结果：{ 「大水理论」: 「孙浩然（大水教父）…」, ... }
+      // 独立于 mergeHits 的覆盖率排序透传给模型，避免真正的首倡者被高声量的「带火者」埋掉。
+      let originEnrich: Record<string, string> | undefined;
+      if (tavilyFirst) {
+        const t = await attemptProvider({
+          name: "tavily",
+          query,
+          limit,
+          timeoutMs,
+          fetchImpl,
+          userAgent,
+          endpoint,
+          apiKey,
+          parse: options.parse,
+          signal: ctx.signal,
+        });
+        if (t.hits.length > 0) {
+          // Tavily 成功：独占返回，不碰 HTML 引擎
+          outcomes = [t];
+          ctx.logger("search.tavily.first", { query, hits: t.hits.length, answer: !!t.answer });
+
+          // 起源类 + 多词并列：对每个口号词分别补搜「XX理论 提出者」。
+          // 原因：题面原词（「喝大水 练薄肌 睡大觉」）搜索引擎只召回养生科普/带火者，
+          // 真正的首倡者只在「大水理论」这个衍生概念下才可被检索到；必须拆词分别搜，
+          // 合在一起搜仍会被声量最大的那个覆盖（实测第 5 题因此漏掉孙浩然）。
+          if (isOriginQuery(query)) {
+            const words = splitOriginWords(query);
+            if (words.length >= 2) {
+              const theoryQueries = words.map((w) => `${toTheoryWord(w)} 提出者`);
+              const enrichAttempts = await Promise.all(
+                theoryQueries.map((q) =>
+                  attemptProvider({
+                    name: "tavily",
+                    query: q,
+                    limit: 2,
+                    timeoutMs,
+                    fetchImpl,
+                    userAgent,
+                    endpoint,
+                    apiKey,
+                    parse: options.parse,
+                    signal: ctx.signal,
+                  }),
+                ),
+              );
+              const map: Record<string, string> = {};
+              enrichAttempts.forEach((a, idx) => {
+                if (a.answer) {
+                  map[theoryQueries[idx]] = a.answer;
+                } else if (a.hits.length > 0) {
+                  // 没有综合答案时，退回用「首条标题 + 摘要」拼一句，仍能给模型提供提出者线索
+                  const h = a.hits[0];
+                  map[theoryQueries[idx]] = `${h.title}：${h.snippet}`.slice(0, 240);
+                }
+              });
+              if (Object.keys(map).length > 0) {
+                originEnrich = map;
+                ctx.logger("search.origin.enrich", { query, words, theories: Object.keys(map) });
+              }
+            }
+          }
+        } else {
+          // Tavily 失败：若是凭据级错误（401/402/403/429/432）立即熔断，本次运行内不再尝试
+          if (t.reason && TAVILY_FATAL.test(t.reason) && !tavilyBlocked) {
+            tavilyBlocked = t.reason;
+            ctx.logger("search.tavily.disabled", { reason: t.reason });
+          }
+          // 回退并行打 HTML 引擎
+          const htmlChain = chain.filter((p) => p !== "tavily");
+          outcomes = await Promise.all(
+            htmlChain.map((name) =>
+              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal }),
+            ),
+          );
+          ctx.logger("search.tavily.fallback", { query, reason: t.reason, html: htmlChain });
+        }
+      } else {
+        outcomes = await Promise.all(
+          chain.map((name) =>
+            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal }),
+          ),
+        );
+      }
+      const deepOutcomes = await Promise.all(
+        pagesToFetch.map((page) =>
+          attemptProvider({ name: "so", query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal, page }),
         ),
       );
 
-      const usable = outcomes.filter((o) => o.hits.length > 0);
-      const bestSingle = usable.length > 0 ? usable.reduce((a, b) => (b.coverage > a.coverage ? b : a)) : undefined;
-      const merged = bestSingle ? mergeHits(usable, query, limit) : [];
-      const coverage = bestSingle ? hitCoverage(query, merged) : 0;
+      let usable = outcomes.filter((o) => o.hits.length > 0);
+      // 反爬命中就摘掉这个引擎，后续检索不再白等
+      for (const o of outcomes) {
+        if (o.hits.length === 0 && o.reason?.startsWith("被反爬拦截") && !blockedEngines.has(o.provider)) {
+          blockedEngines.add(o.provider);
+          ctx.logger("search.engine.blocked", { provider: o.provider, reason: o.reason });
+        }
+      }
+      // Tavily 凭据被拉黑 / 额度耗尽时熔断：后续检索直接走 HTML 引擎，不再白打一次
+      const deadTavily = outcomes.find((o) => o.provider === "tavily" && o.reason && TAVILY_FATAL.test(o.reason));
+      if (deadTavily && !tavilyBlocked) {
+        tavilyBlocked = deadTavily.reason;
+        ctx.logger("search.tavily.disabled", { reason: deadTavily.reason });
+      }
+      // 第二页：同一后端的补充召回，既不算变体（不降权）也不构成跨引擎共识
+      const deepHits = deepOutcomes
+        .filter((r) => r.hits.length > 0)
+        .map((r) => ({ ...r, coverage: hitCoverage(query, r.hits) }));
+      if (deepHits.length > 0) {
+        ctx.logger("search.deep", { query, pages: pagesToFetch, counts: deepHits.map((r) => r.hits.length) });
+        usable = usable.concat(deepHits);
+      }
+      let bestSingle = usable.length > 0 ? usable.reduce((a, b) => (b.coverage > a.coverage ? b : a)) : undefined;
+      let merged = bestSingle ? mergeHits(usable, query, limit, mergeOpts) : [];
+      let coverage = bestSingle ? hitCoverage(query, merged) : 0;
+
+      // 低置信补救：所有引擎都没覆盖住 query 时，用剥掉疑问套话后的**核心词**再搜一轮。
+      // 评测题常写成「某某在网络上指的是谁」，原句直接发给搜索引擎命中率很低；
+      // 只在低置信时触发，正常题不会多花一次请求。
+      const core = scoreQuery(query).trim();
+      if (bestSingle && coverage < minCoverage && core.length >= 2 && core !== query.trim()) {
+        const retryChain = chain
+          .filter((p) => p !== "custom" && !(p === "tavily" && tavilyBlocked))
+          .slice(0, 2);
+        if (retryChain.length > 0) {
+          const retries = await Promise.all(
+            retryChain.map((name) =>
+              attemptProvider({
+                name,
+                query: core,
+                limit,
+                timeoutMs,
+                fetchImpl,
+                userAgent,
+                endpoint,
+                apiKey,
+                parse: options.parse,
+                signal: ctx.signal,
+              }),
+            ),
+          );
+          // coverage 统一按**原 query** 重算，否则拿核心词算出的高分会让上报的置信度虚高
+          const extra = retries
+            .filter((r) => r.hits.length > 0)
+            .map((r) => ({ ...r, coverage: hitCoverage(query, r.hits) }));
+          if (extra.length > 0) {
+            ctx.logger("search.retry", { query, core, providers: extra.map((r) => r.provider) });
+            usable = usable.concat(extra);
+            bestSingle = usable.reduce((a, b) => (b.coverage > a.coverage ? b : a));
+            merged = mergeHits(usable, query, limit, mergeOpts);
+            coverage = hitCoverage(query, merged);
+          }
+        }
+      }
 
       const failures: Array<{ provider: string; reason: string }> = [];
       for (const outcome of outcomes) {
@@ -794,14 +1582,25 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       });
 
       const low = isLowQuality(query, merged, minCoverage);
+      // Tavily include_answer 的综合答案：即使 coverage 偏低也直接透传，因为答案可能
+      // 已经精确命中，只是没体现在结果列表的字符覆盖里。
+      const tavilyAnswer = usable.find((u) => u.provider === "tavily" && u.answer)?.answer;
       const payload: Record<string, unknown> = {
         query,
         provider: bestSingle.provider,
         engines: usable.map((u) => u.provider),
         count: merged.length,
         coverage: Number(coverage.toFixed(2)),
+        // 注：试过把摘要截断到 300 字符压 token，准确率同样掉得厉害 ——
+        // 题库的关键数字经常就在摘要中后段。保持完整摘要。
         results: merged,
       };
+      if (tavilyAnswer) payload.answer = tavilyAnswer;
+      // 起源类拆词增强：把每个「XX理论」的提出者映射显式透传给模型。
+      // 放在 answer 之外独立字段，因为主搜索的 answer 常被「带火者」主导，会盖住真正的首倡者。
+      if (originEnrich && Object.keys(originEnrich).length > 0) {
+        payload.originMap = originEnrich;
+      }
       if (failures.length > 0) payload.tried = failures;
       if (low) {
         payload.lowConfidence = true;

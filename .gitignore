@@ -25,6 +25,15 @@ harness-bench.exe
 harness-bench
 
 # Windows 评测入口（本机生成，不入库）
-ruoxi.exe
+lingming.exe
 scripts/sea-prep.blob
 scripts/sea-config.json
+
+# 评测运行时临时产物（本地跑分生成，不入库）
+trace.jsonl
+answer.txt
+preflight.png
+*.old
+*.bak
+*.bak-*
+.workbuddy/

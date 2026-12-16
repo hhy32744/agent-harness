@@ -1,12 +1,12 @@
 /**
- * 生成 ruoxi.exe：用 Node 官方的 Single Executable Application 做一层转发壳。
+ * 生成 lingming.exe：用 Node 官方的 Single Executable Application 做一层转发壳。
  *
  * 产物 = 当前 node.exe 的副本 + 一个很小的 SEA blob，所以不需要额外下载运行时。
  * 平台 Runner 在 Windows 上只能直接 CreateProcess 一个可执行文件，
  * npm 的 .cmd shim 过不了这一关，这个 exe 就是为了补上这一格。
  *
  * 用法：
- *   node scripts/build-exe.mjs           # 生成 ./ruoxi.exe
+ *   node scripts/build-exe.mjs           # 生成 ./lingming.exe
  *   node scripts/build-exe.mjs --clean   # 只删产物
  */
 import { execFileSync } from "node:child_process";
@@ -16,13 +16,13 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "..");
-const exePath = join(root, "ruoxi.exe");
+const exePath = join(root, "lingming.exe");
 const blobPath = join(here, "sea-prep.blob");
 const configPath = join(here, "sea-config.json");
 
 if (process.argv.includes("--clean")) {
   for (const p of [exePath, blobPath, configPath]) rmSync(p, { force: true });
-  process.stdout.write("已清理 ruoxi.exe / sea-prep.blob / sea-config.json\n");
+  process.stdout.write("已清理 lingming.exe / sea-prep.blob / sea-config.json\n");
   process.exit(0);
 }
 

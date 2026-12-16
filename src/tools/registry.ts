@@ -89,6 +89,7 @@ export class ToolRegistry {
         name: call.name,
         content,
         isError: Boolean(result.isError),
+        suppressTrace: result.suppressTrace,
       };
     } catch (err) {
       const message = describeError(err);

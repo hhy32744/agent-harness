@@ -17,6 +17,7 @@ import {
   renderEvent,
   newRenderState,
   parseTavilyJson,
+  parseBingRss,
   createWebSearchTool,
   clearSearchCache,
   ScriptedLLM,
@@ -25,13 +26,22 @@ import {
   Session,
   say,
 } from "../src";
-import type { ToolDefinition, SessionEvent } from "../src";
+import {
+  coverageOf,
+  blockCoverage,
+  authorityOf,
+  hasFreshnessIntent,
+  extractYears,
+  recencyBonus,
+  mergeHits,
+} from "../src";
+import type { ToolDefinition, SessionEvent, SearchHit, SearchProvider, SearchAttempt } from "../src";
 import { runTui } from "../src/tui";
 import { parseArgv } from "../src/cli/args";
 import { resolveConfig } from "../src/cli/config";
 
 function baseEnv(): NodeJS.ProcessEnv {
-  return { HOME: tmpdir(), RUOXI_HOME: tmpdir(), PATH: process.env.PATH };
+  return { HOME: tmpdir(), LINGMING_HOME: tmpdir(), PATH: process.env.PATH };
 }
 
 // ===== 预设插件管理 =====
@@ -172,16 +182,16 @@ test("resolveConfig：--preset 覆盖默认工具/角色/预算，命令行显�
   assert.equal(cfg2.role, "自定义");
 });
 
-test("defaultPresetFile 遵循 RUOXI_HOME", () => {
-  const env = { RUOXI_HOME: "/tmp/my-ruoxi" };
-  assert.equal(defaultPresetFile(env), join("/tmp/my-ruoxi", "presets.json"));
+test("defaultPresetFile 遵循 LINGMING_HOME", () => {
+  const env = { LINGMING_HOME: "/tmp/my-lingming" };
+  assert.equal(defaultPresetFile(env), join("/tmp/my-lingming", "presets.json"));
 });
 
 // ===== TUI 渲染 =====
 
-test("renderBanner 含 RUOXI / agent 名 / 快捷键", () => {
+test("renderBanner 含 LINGMING / agent 名 / 快捷键", () => {
   const s = renderBanner({ agent: "agent-harness", llm: "deepseek/deepseek-flash" });
-  assert.match(s, /RRRR/);
+  assert.match(s, /LLLLL/);
   assert.match(s, /agent-harness/);
   assert.match(s, /Esc 取消/);
 });
@@ -263,6 +273,151 @@ test("runTui 能启动并驱动一次 web_search 工具调用，随后 /exit", a
   assert.ok(outcome.sessionPath && /session\.jsonl$/.test(outcome.sessionPath), "应落盘 session.jsonl");
 });
 
+// ===== 多引擎融合排序 =====
+
+const mkHit = (title: string, url: string, snippet = ""): SearchHit => ({ title, url, snippet });
+const mkAttempt = (provider: SearchProvider, hits: SearchHit[]): SearchAttempt => ({
+  provider,
+  hits,
+  coverage: 0,
+  ms: 1,
+});
+
+test("coverageOf：标题命中与摘要命中可分别计算", () => {
+  assert.equal(coverageOf("量子计算 突破", "量子计算再获突破"), 1);
+  assert.equal(coverageOf("量子计算 突破", "与本主题无关"), 0);
+});
+
+test("authorityOf：政府/百科加分，内容农场与站内问答降权，未知域名中性", () => {
+  assert.ok(authorityOf("www.moa.gov.cn") > 0, "gov.cn 应加分");
+  assert.ok(authorityOf("baike.baidu.com") > 0, "百科应加分");
+  assert.ok(authorityOf("blog.csdn.net") < 0, "内容农场应降权");
+  assert.ok(authorityOf("zhidao.baidu.com") < 0, "站内问答应降权");
+  assert.equal(authorityOf("some-unknown-site.test"), 0, "未知域名不加不减");
+});
+
+test("blockCoverage：单字概念也算命中，能区分同名不同事的页面", () => {
+  const q = "张铁牛 是什么梗";
+  const realNews = blockCoverage(q, "苹果CEO张铁牛 谐音梗让网友直呼好记");
+  const namesake = blockCoverage(q, "愁容骑士张铁牛 不想学法律的会计不是好翻译");
+  assert.ok(realNews > namesake, `真新闻(${realNews}) 应高于同名页(${namesake})`);
+  assert.equal(realNews, 1);
+});
+
+test("mergeHits：标题整串复述 query 的聚合页，排在正常内容页之后", () => {
+  const q = "2026年12月 诺贝尔奖 颁发";
+  // 搜索站自己的"最新相关信息"卡片：标题把 query 原样贴一遍
+  const portal = mkAttempt("baidu", [
+    mkHit("2026年12月 诺贝尔奖 颁发的最新相关信息", "https://www.baidu.com/s?wd=x", "2026年12月 诺贝尔奖 颁发"),
+  ]);
+  const news = mkAttempt("so", [
+    mkHit("2026年12月诺贝尔奖颁发时间公布", "https://www.163.com/a", "2026年12月诺贝尔奖颁发时间已公布"),
+  ]);
+
+  const merged = mergeHits([portal, news], q, 2);
+  assert.equal(merged[0]!.url, "https://www.163.com/a", "内容页应排在聚合卡片之前");
+});
+
+test("mergeHits：被两家引擎同时返回的结果，排在单引擎第一名之前", () => {
+  const q = "张晓明 院士 获奖";
+  const so = mkAttempt("so", [
+    mkHit("无关页面", "https://noise.test/1", "广告"),
+    mkHit("张晓明院士获奖", "https://news.test/a", "张晓明院士获国家科技进步奖"),
+  ]);
+  const bing = mkAttempt("bing", [mkHit("张晓明院士获奖", "https://news.test/a", "张晓明院士获国家科技进步奖")]);
+  const baidu = mkAttempt("baidu", [mkHit("单引擎排第一但只有一家", "https://other.test/b", "张晓明院士 获奖 提名")]);
+
+  const merged = mergeHits([so, bing, baidu], q, 5);
+  assert.equal(merged[0]!.url, "https://news.test/a", "共识结果应排第一");
+});
+
+test("mergeHits：标题命中优先于只在摘要里顺带提到", () => {
+  const q = "量子计算 突破";
+  const a = mkAttempt("so", [mkHit("量子计算再获突破", "https://t.test/1")]);
+  const b = mkAttempt("bing", [mkHit("其他新闻", "https://s.test/2", "顺带提到量子计算 突破")]);
+
+  const merged = mergeHits([a, b], q, 5);
+  assert.equal(merged[0]!.url, "https://t.test/1");
+});
+
+test("mergeHits：同一站点最多 2 条，聚合站不能占满结果位", () => {
+  const q = "事件 进展";
+  const zhihu = [1, 2, 3, 4].map((n) => mkHit(`事件进展${n}`, `https://www.zhihu.com/q/${n}`, "事件 进展"));
+  const others = [
+    mkHit("官方通报事件进展", "https://www.gov.cn/x", "事件 进展"),
+    mkHit("事件进展综述", "https://site1.test/a", "事件 进展"),
+    mkHit("事件进展时间线", "https://site2.test/b", "事件 进展"),
+  ];
+
+  const merged = mergeHits([mkAttempt("so", zhihu), mkAttempt("bing", others)], q, 4);
+  assert.equal(merged.filter((h) => h.url.includes("zhihu.com")).length, 2, "同一站点不超过 2 条");
+  assert.ok(merged.some((h) => h.url.includes("gov.cn")), "权威域名应进入结果");
+  assert.equal(merged.length, 4, "总数仍按要求返回");
+});
+
+test("hasFreshnessIntent：只认相对时间词，query 自带年份不算", () => {
+  assert.equal(hasFreshnessIntent("某事件 最新进展"), true);
+  assert.equal(hasFreshnessIntent("这个月有哪些新规"), true);
+  assert.equal(hasFreshnessIntent("2026年诺贝尔奖 颁发"), false);
+  assert.equal(hasFreshnessIntent("Spark checkpoint 配置"), false);
+});
+
+test("extractYears：认 4 位年份和 26-09-10 这种日期，不把版本号当年份", () => {
+  const now = new Date("2026-12-10");
+  assert.deepEqual(extractYears("2026年12月发布", now), [2026]);
+  assert.deepEqual(extractYears("发布于 26-09-10 17:28", now), [2026]);
+  assert.deepEqual(extractYears("Spark 3.2 checkpoint 教程", now), []);
+  assert.deepEqual(extractYears("2019 年奖金上涨", now), [2019]);
+});
+
+test("recencyBonus：问「最新」时旧年份扣分，没写日期保持中性", () => {
+  const now = new Date("2026-12-10");
+  assert.ok(recencyBonus("最新进展", "2026年报道", now) > 0);
+  assert.equal(recencyBonus("最新进展", "看不到日期的一段话", now), 0, "无日期不惩罚");
+  assert.ok(recencyBonus("最新进展", "2023年报道", now) < 0);
+  // 非时效 query 一律不加不减
+  assert.equal(recencyBonus("2026年诺贝尔奖", "2019 年奖金上涨", now), 0);
+});
+
+test("web_search：开启 deepPages 时抓 360 第二页，结果并入候选池", async () => {
+  clearSearchCache();
+  const calls: string[] = [];
+  const fakeFetch = (async (url: string) => {
+    const u = String(url);
+    calls.push(u);
+    const page2 = u.includes("pn=2");
+    const html = `<div class="g-card res-list og" data-pcurl="https://p${page2 ? 2 : 1}.test/x"><a class="alink"><h3 class="res-title">第${page2 ? "二" : "一"}页的干货内容</h3><p class="g-main summary">干货 内容 详解</p></a></div>`;
+    return new Response(html, { headers: { "content-type": "text/html" } });
+  }) as typeof fetch;
+
+  const tool = createWebSearchTool({ provider: "so", fetchImpl: fakeFetch, deepPages: [2] });
+  const res = await tool.run({ query: "干货 内容" }, { scope: new Scope(), sessionId: "t", logger: () => {} });
+
+  assert.ok(calls.some((c) => c.includes("pn=2")), "应请求 360 第二页");
+  assert.equal(calls.filter((c) => !c.includes("pn=2")).length, 1, "第一页只请求一次");
+  assert.match(res.content, /p2\.test/, "第二页结果应并入");
+});
+
+test("web_search：低置信时用核心词补搜一轮，结果被并入", async () => {
+  clearSearchCache();
+  const calls: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    const q = new URL(url).searchParams.get("q") ?? "";
+    calls.push(q);
+    // 原句只会拿到词典废页；剥掉疑问词后的核心词能命中正确页面
+    const html = q.includes("在网络上指的是谁")
+      ? '<div class="g-card res-list og" data-pcurl="https://noise.test/x"><a class="alink"><h3 class="res-title">词典：张</h3></a></div>'
+      : '<div class="g-card res-list og" data-pcurl="https://story.test/zhang"><a class="alink"><h3 class="res-title">张铁牛是谁</h3><p class="g-main summary">张铁牛是网络梗</p></a></div>';
+    return new Response(html, { status: 200 });
+  }) as typeof fetch;
+
+  const tool = createWebSearchTool({ provider: "so", fetchImpl });
+  const res = await tool.run({ query: "张铁牛在网络上指的是谁" }, { scope: new Scope(), sessionId: "t", logger: () => {} });
+
+  assert.ok(calls.some((c) => !c.includes("在网络上")), "应补发一次核心词搜索");
+  assert.match(res.content, /story\.test/, "补搜到的正确页面应并入结果");
+});
+
 // ===== Tavily =====
 
 test("parseTavilyJson 正确抽取结构化结果并过滤非法 URL", () => {
@@ -288,7 +443,69 @@ test("Tavily 后端：缺 key 直接报错，不发起网络请求", async () =>
   };
   const res = await tool.run({ query: "test" }, ctx);
   assert.equal(res.isError, true);
-  assert.match(res.content, /RUOXI_TAVILY_KEY/);
+  assert.match(res.content, /LINGMING_TAVILY_KEY/);
+});
+
+test("必应 RSS 解析：title/link/description 齐全，支持 CDATA 与实体转义", () => {
+  const xml = `<?xml version="1.0" encoding="utf-8" ?><rss version="2.0"><channel>
+    <item><title>MiniMax 发布中期业绩</title><link>https://news.test/a</link>
+      <description>上市开支同比增加 12% &amp; 毛利率改善</description></item>
+    <item><title><![CDATA[第二篇 <b>标题</b>]]></title><link>https://news.test/b</link>
+      <description><![CDATA[摘要二]]></description></item>
+    <item><title>坏链接</title><link>javascript:void(0)</link><description>x</description></item>
+  </channel></rss>`;
+  const hits = parseBingRss(xml, 10);
+  assert.equal(hits.length, 2, "非 http 链接要被丢掉");
+  assert.equal(hits[0]!.title, "MiniMax 发布中期业绩");
+  assert.equal(hits[0]!.url, "https://news.test/a");
+  assert.match(hits[0]!.snippet, /上市开支同比增加 12% & 毛利率改善/);
+  assert.equal(hits[1]!.title, "第二篇 标题", "CDATA 与内联标签都要清掉");
+  assert.equal(hits[1]!.snippet, "摘要二");
+});
+
+test("被反爬拦过的引擎本次运行内不再请求（阿里系验证页）", async () => {
+  clearSearchCache();
+  // 真实风控页是 1KB 级的 JS 跳转，这里按同形状构造（必须 >64 字节，
+  // 否则会先命中「返回空页面」判定，测不到反爬分支）
+  const ALI_PUNISH =
+    `<script>sessionStorage.x5referer = window.location.href;var url = "https://quark.sm.cn//s/` +
+    `_____tmd_____/punish?x5secdata=abcdefghijklmnop&x5step=1";window.location.replace(url);</script>`;
+  const seen: string[] = [];
+  const tool = createWebSearchTool({
+    fetchImpl: (async (url: string) => {
+      const u = String(url);
+      seen.push(u);
+      if (u.includes("quark.sm.cn")) return new Response(ALI_PUNISH, { status: 200 });
+      return new Response("<html></html>", { status: 200 });
+    }) as typeof fetch,
+  });
+  const ctx = { scope: new Scope(), sessionId: "s", logger: () => {} };
+  await tool.run({ query: "第一个中文查询" }, ctx);
+  assert.equal(seen.filter((u) => u.includes("quark.sm.cn")).length, 1, "首次应尝试夸克");
+  // 注入 fetchImpl 时缓存关闭，第二次一定真发请求；熔断后不应再碰夸克
+  await tool.run({ query: "第二个中文查询" }, ctx);
+  assert.equal(seen.filter((u) => u.includes("quark.sm.cn")).length, 1, "被拦后不应重复请求夸克");
+});
+
+test("Tavily 凭据失效（401）后熔断：同一实例后续查询不再打 Tavily", async () => {
+  clearSearchCache();
+  let tavilyCalls = 0;
+  const tool = createWebSearchTool({
+    apiKey: "dead-key",
+    fetchImpl: (async (url: string) => {
+      if (String(url).includes("api.tavily.com")) {
+        tavilyCalls += 1;
+        return { ok: false, status: 401, statusText: "Unauthorized", text: async () => "{}" } as unknown as Response;
+      }
+      return { ok: true, status: 200, text: async () => "<html></html>" } as unknown as Response;
+    }) as typeof fetch,
+  });
+  const ctx = { scope: new Scope(), sessionId: "x", logger: () => {} };
+  await tool.run({ query: "第一个中文查询" }, ctx);
+  assert.equal(tavilyCalls, 1, "首次应尝试 Tavily");
+  // 注入 fetchImpl 时缓存关闭，第二次一定会真发请求；熔断生效后不应再碰 Tavily
+  await tool.run({ query: "第二个中文查询" }, ctx);
+  assert.equal(tavilyCalls, 1, "凭据失效后不应重复尝试 Tavily");
 });
 
 test("Tavily 后端：用注入 fetch 返回 JSON 并解析；重复查询命中缓存不发第二次请求", async () => {
@@ -301,7 +518,8 @@ test("Tavily 后端：用注入 fetch 返回 JSON 并解析；重复查询命中
     fetchImpl: (async (_url: string, init?: RequestInit) => {
       calls += 1;
       assert.equal(init?.method, "POST");
-      assert.match(String(init?.body), /test-key/);
+      // 认证走 Authorization: Bearer 头，body 里不再带 api_key（旧版用法已废弃）
+      assert.equal((init?.headers as Record<string, string>)?.authorization, "Bearer test-key");
       return { ok: true, text: async () => JSON.stringify({ results: [{ title: "R", url: "https://r.test", content: "c" }] }), json: async () => ({ results: [{ title: "R", url: "https://r.test", content: "c" }] }) } as unknown as Response;
     }) as typeof fetch,
   });

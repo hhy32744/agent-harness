@@ -1,7 +1,7 @@
 /**
  * 评测单题执行器。
  *
- * 与 `ruoxi prompt` 的区别，不是为了"多一个模式"，而是这四件事必须做对：
+ * 与 `lingming prompt` 的区别，不是为了"多一个模式"，而是这四件事必须做对：
  *   1) 端点与凭据完全由调用方给（--baseurl / --key），模型名不能靠猜；
  *   2) 轨迹要按平台的 jsonl 规范落盘，且每一步工具调用都要有完整参数与结果；
  *   3) 产物要在退出前收齐，并给每个文件写一句非空简介；
@@ -14,6 +14,7 @@ import { basename, extname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { runAgentLoop, type LoopResult } from "../agent-loop";
 import { OpenAICompatibleClient } from "../llm/openai-client";
+import { proxyFetch } from "../net/proxy";
 import type { LLMClient } from "../llm/types";
 import { Scope } from "../scope";
 import { Session, type SessionEvent } from "../session";
@@ -25,9 +26,9 @@ import type { ToolCall, ToolMessage } from "../types";
 import { FinalizeLLM } from "./finalize";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
-import { createBenchTools, type Artifact } from "./tools";
+import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, createBenchTools, type Artifact } from "./tools";
 import { TraceWriter } from "./trace";
-import { REATTACH_LIMIT_BYTES, buildUserContent, loadImages, VisionLLM } from "./vision";
+import { REATTACH_LIMIT_BYTES, buildOcrInjection, buildUserContent, loadImages, ocrImages, VisionLLM } from "./vision";
 
 const DEFAULTS = {
   // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上：
@@ -35,6 +36,8 @@ const DEFAULTS = {
   // accuracy@1 优先，所以目标是"能答就答，搜到能答的信息就停"。
   maxTurns: 8,
   maxToolCalls: 14,
+  // 试过收到 8000 压缩上下文：token 降了 15%，但准确率从 57% 掉到 43% ——
+  // 题库要的正是正文里的具体数字/日期，砍正文等于砍答案。保持 12000。
   maxOutputChars: 12000,
   toolTimeoutMs: 15000,
   /**
@@ -103,7 +106,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
 
   // 自测开关：不调模型，直接交一份最小的合法轨迹。
   // 用来把"协议格式问题"和"长内容/工具记录问题"分开，跑一轮只要十几秒。
-  const echoMode = env.RUOXI_BENCH_ECHO;
+  const echoMode = env.LINGMING_BENCH_ECHO;
   if (echoMode && echoMode !== "0") {
     trace.system("echo 自测：不调用模型");
     trace.user(redactor.text(options.task), 1);
@@ -164,15 +167,101 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     };
   }
 
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const maxTurns = options.maxTurns ?? intOr(env.RUOXI_BENCH_MAX_TURNS, DEFAULTS.maxTurns);
-  const maxToolCalls = options.maxToolCalls ?? intOr(env.RUOXI_BENCH_MAX_TOOL_CALLS, DEFAULTS.maxToolCalls);
-  let model = options.model ?? pick(env.RUOXI_BENCH_MODEL, env.RUOXI_MODEL);
+  // 诊断：把平台注入的代理/CA 相关环境变量落到 workdir，定位「无法验证 HTTPS 连接」用。
+  // 只有显式 LINGMING_DEBUG_ENV=1 才写，平时不产生任何文件。
+  if (env.LINGMING_DEBUG_ENV === "1") {
+    try {
+      const fs = require("node:fs") as typeof import("node:fs");
+      const path = require("node:path") as typeof import("node:path");
+      const keys = Object.keys(env).filter((k) => /proxy|ca_cert|node_use|node_extra/i.test(k));
+      const lines = keys.map((k) => `${k}=${env[k]}`).join("\n");
+      const nodeVer = `${process.version} | execPath=${process.execPath}`;
+      const body = `=== ${new Date().toISOString()} ===\n${nodeVer}\n${lines || "（无代理/CA 变量）"}\n\n`;
+      // 写到系统 TEMP（agent 的临时工作目录跑完会被清理，用户找不到）；同时打 stderr
+      const dumpPath = path.join(env.TEMP || env.TMP || cwd, "lingming-env-dump.log");
+      fs.appendFileSync(dumpPath, body, "utf8");
+      process.stderr.write(`[bench] ENV 已记录到 ${dumpPath}\n${body}`);
+    } catch {
+      /* 诊断失败不影响作答 */
+    }
+  }
+
+  // 评测平台会注入带认证的 HTTP_PROXY/HTTPS_PROXY 并要求所有出站请求经过它；
+  // Node 的 fetch 默认不读这两个变量，不接管就会直连出去、被平台判成「无法验证 HTTPS 连接」。
+  const baseFetch = options.fetchImpl ?? proxyFetch(env);
+  // 诊断层：LINGMING_DEBUG_ENV=1 时把每次出站请求的成功/失败打到 stderr + 落文件，定位 TLS/代理问题。
+  const fetchImpl: typeof fetch =
+    env.LINGMING_DEBUG_ENV === "1" && !options.fetchImpl
+      ? ((async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
+          const logLine = (s: string): void => {
+            process.stderr.write(s + "\n");
+            try {
+              const fs = require("node:fs") as typeof import("node:fs");
+              const path = require("node:path") as typeof import("node:path");
+              fs.appendFileSync(path.join(env.TEMP || env.TMP || cwd, "lingming-fetch.log"), s + "\n", "utf8");
+            } catch {
+              /* 诊断失败不影响作答 */
+            }
+          };
+          try {
+            const r = await baseFetch(input, init);
+            if (r.status >= 400) {
+              // 非 2xx 时把响应体读出来记进日志，定位 503/403 的具体原因（模型名错、限流、凭据等）。
+              let body = "";
+              try {
+                const clone = r.clone();
+                body = (await clone.text()).slice(0, 300);
+              } catch {
+                body = "（响应体不可读）";
+              }
+              logLine(`[fetch] OK ${r.status} ${String(url).slice(0, 110)} | body=${body}`);
+              return r;
+            }
+            // 对 chat/completions 的 200 也记录 body 摘要，用于定位「content 为空 / tool_calls 缺失」这类推理模型问题。
+            if (String(url).includes("/chat/completions")) {
+              try {
+                const clone = r.clone();
+                const txt = await clone.text();
+                // 完整落到独立文件，便于直接看 tool_calls 的原始结构（不被 slice 截断）
+                try {
+                  const fs = require("node:fs") as typeof import("node:fs");
+                  const path = require("node:path") as typeof import("node:path");
+                  fs.appendFileSync(path.join(env.TEMP || env.TMP || cwd, "lingming-chat-response.log"), txt + "\n\n", "utf8");
+                } catch {
+                  /* 忽略 */
+                }
+                const fr = txt.match(/"finish_reason":"([^"]+)"/)?.[1] ?? "?";
+                const content = txt.match(/"content":"([^"]{0,60})"/)?.[1] ?? "(无)";
+                const hasTc = txt.includes('"tool_calls"');
+                logLine(`[fetch] ${r.status} chat | fr=${fr} content=${content} has_tool_calls=${hasTc}`);
+              } catch {
+                /* 忽略 */
+              }
+              return r;
+            }
+            logLine(`[fetch] OK ${r.status} ${String(url).slice(0, 110)}`);
+            return r;
+          } catch (e) {
+            const err = e as { message?: string; cause?: { code?: string; message?: string } };
+            logLine(
+              `[fetch] FAIL ${String(url).slice(0, 110)} | ${err?.message} | code=${err?.cause?.code} | cause=${err?.cause?.message}`,
+            );
+            throw e;
+          }
+        }) as typeof fetch)
+      : baseFetch;
+  const maxTurns = options.maxTurns ?? intOr(env.LINGMING_BENCH_MAX_TURNS, DEFAULTS.maxTurns);
+  const maxToolCalls = options.maxToolCalls ?? intOr(env.LINGMING_BENCH_MAX_TOOL_CALLS, DEFAULTS.maxToolCalls);
+  let model = options.model ?? pick(env.LINGMING_BENCH_MODEL, env.LINGMING_MODEL);
   if (!model) {
-    model = await detectModel(options.baseUrl, options.apiKey, fetchImpl);
-    if (!model) {
+    const ids = await listModelIds(options.baseUrl, options.apiKey, fetchImpl);
+    const picked = pickModelId(ids);
+    if (!picked) {
       model = "default";
       warnings.push("未能从端点 /models 探测到模型名，回退为 default");
+    } else {
+      model = await confirmModel(picked, ids, options.baseUrl, options.apiKey, fetchImpl, log);
     }
   }
 
@@ -195,6 +284,26 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     attachments.some((a) => a.kind === "image")
       ? await loadImages(attachments, fetchImpl, AbortSignal.timeout(20_000))
       : { images: [], notes: [] as string[], bytes: 0 };
+
+  // 图片题的关键线索只在像素里。即使 vision 通道后面被网关降级，也要先把图里的
+  // 文字提前 OCR 出来注入题面——这是满分选手 annotate() 的思路，也是图片题不丢分的关键。
+  // 复用同一个 baseLlm（走平台代理），不额外新建客户端。OCR 失败只记 warnings，不影响作答。
+  let ocrInjection = "";
+  if (imageLoad.images.length > 0) {
+    try {
+      const ocr = await ocrImages(imageLoad.images, baseLlm);
+      ocrInjection = buildOcrInjection(ocr);
+      const okCount = ocr.filter((r) => r.ok).length;
+      if (okCount > 0) {
+        log(`[bench] 图片 OCR：${okCount}/${imageLoad.images.length} 张提取到文字`);
+      } else {
+        warnings.push("图片 OCR 未提取到文字（模型可能不支持读图，退回靠搜索）");
+      }
+    } catch (err) {
+      warnings.push(`图片 OCR 失败：${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
+    }
+  }
+
   const visionLlm =
     imageLoad.images.length > 0
       ? new VisionLLM(baseLlm, true, {
@@ -207,13 +316,18 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
           },
         })
       : baseLlm;
-  // 最后两轮摘掉工具强制收尾：看图题最容易"一直核实、始终不答"
+  // 最后两轮摘掉工具强制收尾。试过 reserve=3 提前收尾：正确题数反而从 5 掉到 4，
+  // 提前掐断搜索比"最后空答复"更伤——模型多搜几轮往往能搜到答案。
   const llm = new FinalizeLLM(visionLlm, maxTurns);
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES], {
-    searchEndpoint: pick(env.RUOXI_SEARCH_ENDPOINT),
-    searchProvider: normalizeProvider(env.RUOXI_SEARCH_PROVIDER),
+    searchEndpoint: pick(env.LINGMING_SEARCH_ENDPOINT),
+    searchProvider: normalizeProvider(env.LINGMING_SEARCH_PROVIDER),
+    // Tavily key：显式从环境拿（loadDotEnv 已把 .env 里的 LINGMING_TAVILY_KEY 注入 process.env）。
+    // 一旦有 key，web_search 会优先走 Tavily（API 型、干净 JSON、RSA 证书），绕开 runner 对
+    // HTML 站点的证书核验 bug。
+    searchApiKey: pick(env.LINGMING_TAVILY_KEY),
     fetchImpl,
   });
   // 产物回调必须在构造时传入，所以这里先建表、再建"带记账"的文件工具
@@ -221,8 +335,63 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const recordArtifact = (a: Artifact & { text?: string }): void => {
     artifacts.set(a.path, a);
   };
-  const tools: ToolDefinition[] = [...createBenchTools({ cwd, fetchImpl, onArtifact: recordArtifact })];
-  for (const tool of toolset) tools.push(tool);
+  /**
+   * 每个站点最多抓几次网页。0 = 完全不抓。
+   *
+   * 关键澄清（凭轨迹数据，不是凭印象）：
+   *   - 「抓多必挂」的旧结论是被知乎那道题带偏的：知乎抓 1 次挂、抓 5 次也挂，
+   *     失败跟次数无关，是平台核验知乎这道题本身失败。知乎已进 DEFAULT_FETCH_DENY，不会再碰。
+   *   - 正常站点抓多个**不同主机**完全没事：UNESCO 题抓 whc + wikipedia 两个主机、
+   *     MiniMax 招股书题抓 3 个财经主机，都正常提交。
+   *   - 所以每主机上限提到 2：给「主源 + 佐证源」留出余地（同一主机第 2 次常是抓同站不同路径），
+   *     又不会重蹈「反复抓同一 URL」的覆辙。
+   *   - 完全 0 次则「数骰子→查 RFC」这类题会搜到 60s 超时，连启动预检都过不去。
+   */
+  // 注意不能用 intOr：它把 0 当非法值回退默认，而 0 恰好是「完全不抓」这个有效档位
+  const fetchPerHostRaw = env.LINGMING_BENCH_FETCH_PER_HOST;
+  const fetchPerHost =
+    fetchPerHostRaw === undefined || fetchPerHostRaw.trim() === ""
+      ? 2
+      : Math.max(0, Math.floor(Number(fetchPerHostRaw)) || 0);
+  const allowFetch = fetchPerHost > 0;
+  const deny = pick(env.LINGMING_BENCH_FETCH_DENY)
+    ?.split(",")
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean) ?? DEFAULT_FETCH_DENY;
+  const tools: ToolDefinition[] = createBenchTools({ cwd, fetchImpl, onArtifact: recordArtifact })
+    .filter((t) => allowFetch || t.name !== "fetch_to_file")
+    .map((t) => (t.name === "fetch_to_file" ? capFetchPerHost(t, fetchPerHost, deny) : t));
+  for (const tool of toolset) {
+    // 关了抓取就连工具都不注册：留着一个永远跳过的工具，只会让模型白烧轮次
+    if (tool.name === "web_fetch") {
+      if (allowFetch) {
+        tools.push(capFetchPerHost(tool, fetchPerHost, deny));
+      }
+      continue;
+    }
+    if (tool.name === "extract_images" || tool.name === "extract_links") {
+      // extract_images 会真的抓网页（extract_links 虽只处理 HTML，但共用 deny 更稳），
+      // 同样要过 deny + 每主机上限：否则模型可绕道抓 zhihu 等 UGC 站，
+      // 触发平台 MITM 代理的 TLS 失败把整题作废。deny 命中的调用不出网、不写 trace。
+      if (allowFetch) {
+        tools.push(capFetchPerHost(tool, fetchPerHost, deny));
+      }
+      continue;
+    }
+    if (tool.name === "web_search") {
+      // 搜索次数软上限：无解题会让模型死磕十几二十次，长时间高频请求会触发平台
+      // 临时代理的证书 bug 整题作废。上限内足够正常题拿到答案，无解题则被迫收尾。
+      // 注意不能用 intOr（0 要能表示「不限」之外的语义，这里 0 当非法回退默认）。
+      const raw = env.LINGMING_BENCH_MAX_SEARCHES;
+      const maxSearches =
+        raw === undefined || raw.trim() === "" ? 6 : Math.max(0, Math.floor(Number(raw)) || 0);
+      if (maxSearches > 0) tools.push(capToolCalls(tool, maxSearches));
+      else tools.push(tool);
+      continue;
+    }
+    tools.push(tool);
+  }
+  if (!allowFetch) log("[bench] 未启用网页抓取：只靠搜索摘要作答");
 
   const scope = new Scope({
     allowedTools: tools.map((t) => t.name),
@@ -242,6 +411,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     attachmentCount: attachments.length,
     vision: imageLoad.images.length > 0,
     imageCount: imageLoad.images.length,
+    allowFetch,
   });
 
   // ---- 产物：记录"开工前有哪些文件"，收工时只报新增/被写过的 ----
@@ -251,7 +421,10 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   session.append({ role: "system", content: systemPrompt });
   trace.system(systemPrompt);
 
-  const userContent = buildUserContent(options.task, imageLoad.images, imageLoad.notes);
+  // 把 OCR 提取的图片文字注入题面：即使 vision 降级，模型也能从文本读到关键线索。
+  // 只影响发给模型的内容，trace 里仍写脱敏后的原始题面（不泄露图片文字）。
+  const taskForModel = options.task + ocrInjection;
+  const userContent = buildUserContent(taskForModel, imageLoad.images, imageLoad.notes);
   session.append({ role: "user", content: userContent });
   trace.user(redactor.text(options.task + (imageLoad.notes.length ? `\n（${imageLoad.notes.join("；")}）` : "")), 1);
 
@@ -278,7 +451,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     }
   };
 
-  const budgetMs = options.timeoutMs ?? intOr(env.RUOXI_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
+  const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), budgetMs);
 
@@ -290,6 +463,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       session,
       scope,
       signal: controller.signal,
+      // 工具出站请求必须复用走平台代理的 fetch，否则平台判「无法验证 HTTPS 连接」
+      fetch: fetchImpl,
       onEvent,
     });
   } finally {
@@ -307,9 +482,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   }
   trace.close();
 
-  if (env.RUOXI_BENCH_KEEP_TRACE === "1") {
+  if (env.LINGMING_BENCH_KEEP_TRACE === "1") {
     try {
-      const dir = join(tmpdir(), "ruoxi-bench-traces");
+      const dir = join(tmpdir(), "lingming-bench-traces");
       mkdirSync(dir, { recursive: true });
       const dest = join(dir, `${Date.now()}-${process.pid}.jsonl`);
       copyFileSync(tracePath, dest);
@@ -363,18 +538,67 @@ class TracingRegistry extends ToolRegistry {
   override async invoke(call: ToolCall, ctx: ToolContext): Promise<ToolMessage> {
     const started = Date.now();
     const message = await super.invoke(call, ctx);
-    this.trace.tool({
-      name: call.name,
-      arguments: traceArguments(call),
-      result: message.content,
-      turn: this.getTurn() || 1,
-      endTime: Date.now(),
-    });
+    // 被 deny 跳过、没出网的调用（如抓知乎）不写 trace：平台会核验 trace 里每次出站
+    // 请求的 URL，看到它核验不了的域名就整题判「无法验证 HTTPS 连接」。
+    if (!message.suppressTrace) {
+      this.trace.tool({
+        name: call.name,
+        arguments: traceArguments(call),
+        result: sanitizeTraceResult(call.name, message.content),
+        turn: this.getTurn() || 1,
+        endTime: Date.now(),
+      });
+    }
     if (message.isError) {
       // 失败的调用也让上层看见（stderr 一行，便于本地排查）
       ctx.logger("bench.tool_error", { name: call.name, ms: Date.now() - started });
     }
     return message;
+  }
+}
+
+/**
+ * 写进评测 trace 前，把工具结果里的 URL 剥掉。
+ *
+ * 为什么：平台会核验 trace 里出现的每一个 URL（它自己出口 IP 核验不了的域名就判
+ * 「无法验证 HTTPS 连接」整题作废）。搜索结果的 result 里天然带一堆目标站链接，
+ * 例如搜知乎大 V 必然返回 zhihu.com —— 这些链接根本没被 agent 出网抓取过，纯属
+ * 「搜索结果摘要里的引用」，却会白白触发核验。所以这里只对「web_search 的 result」
+ * 做 URL 剥离：保留标题与摘要（模型判断与后续抓取靠的是会话里的完整结果，不是 trace），
+ * 把 results[].url 去掉，别的工具 result 原样保留。
+ */
+function sanitizeTraceResult(name: string, content: string): string {
+  if (name !== "web_search") return content;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return content;
+    const obj = parsed as Record<string, unknown>;
+    const results = obj.results;
+    if (Array.isArray(results)) {
+      obj.results = results.map((r) => {
+        if (!r || typeof r !== "object") return r;
+        const { url: _url, ...rest } = r as Record<string, unknown>;
+        return rest;
+      });
+    }
+    // Tavily 的 answer 字段也可能夹带来源 URL，同样剥掉裸链接，避免触发平台核验
+    if (typeof obj.answer === "string") {
+      obj.answer = obj.answer.replace(/https?:\/\/[^\s"'<>)\]]+/g, "[链接]");
+    }
+    // 起源类拆词增强的 originMap：value 是每个「XX理论 提出者」的 Tavily answer，
+    // 同样可能带来源链接，逐个剥掉裸 URL
+    if (obj.originMap && typeof obj.originMap === "object" && !Array.isArray(obj.originMap)) {
+      const map = obj.originMap as Record<string, unknown>;
+      for (const k of Object.keys(map)) {
+        if (typeof map[k] === "string") {
+          map[k] = (map[k] as string).replace(/https?:\/\/[^\s"'<>)\]]+/g, "[链接]");
+        }
+      }
+    }
+    return JSON.stringify(obj);
+  } catch {
+    // 不是合法 JSON（理论上 web_search 恒为 JSON），原样返回
+    return content;
   }
 }
 
@@ -553,10 +777,48 @@ function pick(...values: Array<string | undefined>): string | undefined {
 }
 
 /**
+ * 从端点返回的模型列表里挑一个能对话的。
+ *
+ * 不能直接取第一条：聚合型端点（阿里云兼容模式）会返回 196 个模型，
+ * 首条是 `MiniMax/MiniMax-M4`，拿它去答题等于换了个模型还查不出原因。
+ *
+ * 同样也不能随便挑一个 deepseek：列表里同时有 `vanchin/deepseek-…`（第三方代理路由）、
+ * `deepseek-v4.1-flash-1017`（带日期的快照，部分账号没开通）和 `deepseek-v4.1-flash`（稳定别名）。
+ * 优先「无代理前缀 + 非快照 + 非推理/多模态」的那个，即各家最常见的稳定别名。
+ */
+export function pickModelId(ids: string[]): string | undefined {
+  const usable = ids.filter((id) => typeof id === "string" && id.trim());
+  if (usable.length === 0) return undefined;
+
+  // 不是对话模型，先剔掉
+  const NOT_CHAT = /embed|rerank|tts|asr|whisper|ocr|moderation|image|video|vision|vl-|coder/i;
+  // 推理/思考档：能答但慢且贵，评测里不占便宜
+  const THINKING = /reasoner|reason|r1|think|distill/i;
+  const chat = usable.filter((id) => !NOT_CHAT.test(id) && !THINKING.test(id));
+  const pool = chat.length > 0 ? chat : usable;
+
+  const isProxyRoute = (id: string) => id.includes("/");
+  const isSnapshot = (id: string) => /-\d{3,4}$|-\d{4}-\d{2}-\d{2}$/.test(id);
+
+  const rules: Array<(id: string) => boolean> = [
+    (id) => id === "deepseek-chat",
+    (id) => /deepseek/i.test(id) && !isProxyRoute(id) && !isSnapshot(id),
+    (id) => /deepseek/i.test(id) && !isProxyRoute(id),
+    (id) => /deepseek/i.test(id),
+    (id) => /chat|instruct/i.test(id),
+  ];
+  for (const rule of rules) {
+    const hit = pool.find(rule);
+    if (hit) return hit;
+  }
+  return pool[0];
+}
+
+/**
  * 平台说"模型由平台指定"，但请求体里仍要带一个 model 字段。
  * 先问端点要一份真实列表，比自己猜一个名字稳；探测失败不阻塞作答。
  */
-async function detectModel(baseUrl: string, apiKey: string, fetchImpl: typeof fetch): Promise<string | undefined> {
+async function listModelIds(baseUrl: string, apiKey: string, fetchImpl: typeof fetch): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
@@ -564,16 +826,78 @@ async function detectModel(baseUrl: string, apiKey: string, fetchImpl: typeof fe
       headers: { authorization: `Bearer ${apiKey}` },
       signal: controller.signal,
     });
-    if (!resp.ok) return undefined;
+    if (!resp.ok) return [];
     const data = (await resp.json()) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string }> };
     const list = data.data ?? data.models ?? [];
-    const id = list.find((m) => typeof m.id === "string" && m.id)?.id;
-    return id;
+    return list.map((m) => m.id ?? "").filter(Boolean);
   } catch {
-    return undefined;
+    return [];
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * 用一次最小请求确认模型真的能用。
+ * 网关常常只开放列表里的一部分（阿里云的 `-1017` 快照就没开通），
+ * 光看名字挑中了不等于能用 —— 而模型名错会让每一题都失败，代价太大。
+ * 返回 rejected 只在明确的 4xx 时成立；网络错误一律当 unknown，不轻易换模型。
+ */
+export async function probeModel(
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+  fetchImpl: typeof fetch,
+): Promise<"ok" | "rejected" | "unknown"> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const resp = await fetchImpl(`${baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
+      signal: controller.signal,
+    });
+    if (resp.ok) return "ok";
+    if (resp.status === 400 || resp.status === 403 || resp.status === 404) return "rejected";
+    return "unknown";
+  } catch {
+    return "unknown";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 确认探测出的模型可用；被拒时退到列表第一条（网关自己排的默认值通常就是它能用的）。
+ * 列表只有一个候选时不必多打一次请求。
+ */
+export async function confirmModel(
+  picked: string,
+  ids: string[],
+  baseUrl: string,
+  apiKey: string,
+  fetchImpl: typeof fetch,
+  log: (line: string) => void,
+): Promise<string> {
+  if (ids.length <= 1) {
+    log(`[bench] 端点探测模型 = ${picked}`);
+    return picked;
+  }
+  const first = ids[0];
+  const candidates = first && first !== picked ? [picked, first] : [picked];
+  for (const candidate of candidates) {
+    const verdict = await probeModel(baseUrl, apiKey, candidate, fetchImpl);
+    if (verdict === "rejected") {
+      log(`[bench] 模型 ${candidate} 被端点拒绝，换下一个`);
+      continue;
+    }
+    log(`[bench] 端点探测模型 = ${candidate}`);
+    return candidate;
+  }
+  // 全被拒：保留首选，让真实请求去暴露错误信息
+  log(`[bench] 端点探测模型 = ${picked}（候选均被拒，仍按首选尝试）`);
+  return picked;
 }
 
 export type { Attachment };

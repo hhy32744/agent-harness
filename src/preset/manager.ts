@@ -28,9 +28,9 @@ export interface ResolveOptions {
   id?: string;
 }
 
-/** 默认预设文件路径：$RUOXI_HOME/presets.json，未设 RUOXI_HOME 则 ~/.ruoxi/presets.json */
+/** 默认预设文件路径：$LINGMING_HOME/presets.json，未设 LINGMING_HOME 则 ~/.lingming/presets.json */
 export function defaultPresetFile(env: NodeJS.ProcessEnv = process.env): string {
-  const home = env.RUOXI_HOME?.trim() || join(homedir(), ".ruoxi");
+  const home = env.LINGMING_HOME?.trim() || join(homedir(), ".lingming");
   return join(home, "presets.json");
 }
 

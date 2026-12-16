@@ -38,7 +38,7 @@ export interface Preset {
   tools: ToolPolicy;
   /** 对该预设生效的 scope 覆盖，未出现的键沿用运行配置 */
   scope: Partial<ScopePolicy>;
-  /** 覆盖搜索端点；不填则用 RUOXI_SEARCH_ENDPOINT / 默认必应 */
+  /** 覆盖搜索端点；不填则用 LINGMING_SEARCH_ENDPOINT / 默认必应 */
   searchEndpoint?: string;
   /** 追加到系统提示词的业务规则 */
   extraRules: string[];

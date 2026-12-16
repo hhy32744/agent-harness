@@ -26,7 +26,7 @@ interface WireToolCall {
 }
 
 interface WireChoice {
-  message?: { content?: string | null; tool_calls?: WireToolCall[] };
+  message?: { content?: string | null; reasoning_content?: string | null; tool_calls?: WireToolCall[] };
   finish_reason?: string;
 }
 
@@ -101,9 +101,14 @@ export class OpenAICompatibleClient implements LLMClient {
       if (!choice?.message) throw new Error(`LLM 返回体缺少 choices[0].message: ${JSON.stringify(data).slice(0, 300)}`);
 
       const toolCalls = (choice.message.tool_calls ?? []).map(parseToolCall);
+      // 推理模型（deepseek-v4.1-flash 等）会把思考放 reasoning_content，有时 content 为空。
+      // 此时把 reasoning_content 兜底为正文：空 content 会让 agent 停在原地空转，比多带几句思考严重得多。
+      // 只取推理内容里最后一段（通常是最终结论），避免把整段思考过程塞给上层。
+      const rawContent = choice.message.content ?? "";
+      const fallback = rawContent.trim() !== "" ? rawContent : (choice.message.reasoning_content ?? "").trim();
       return {
         role: "assistant",
-        content: choice.message.content ?? "",
+        content: fallback,
         toolCalls,
         usage: data.usage
           ? {
