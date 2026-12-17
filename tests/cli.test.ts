@@ -17,6 +17,7 @@ import { test } from "node:test";
 import { Scope, ScriptedLLM, ToolRegistry, say } from "../src";
 import type { ChatRequest } from "../src";
 import { UsageError, parseArgv, parseHosts } from "../src/cli/args";
+import { listEntries, markCorrect, markWrong, startTask, endTask } from "../src/bench/memory";
 import { runChat } from "../src/cli/chat";
 import { resolveConfig } from "../src/cli/config";
 import { parseSshHosts, runDoctor } from "../src/cli/doctor";
@@ -756,4 +757,61 @@ test(".env：文件不存在时静默返回，不报错也不注入任何键", a
   assert.equal(info.file, undefined);
   assert.deepEqual(info.applied, []);
   assert.deepEqual(Object.keys(env), []);
+});
+
+// ---- memory 子命令 ----
+test("memory：parseArgv 解析 mark-wrong / mark-correct / list", () => {
+  const wrong = parseArgv(["memory", "mark-wrong", "--question", "喝大水 练薄肌 睡大觉", "--lesson", "首倡者是孙浩然"]);
+  assert.equal(wrong.kind, "memory");
+  if (wrong.kind === "memory") {
+    assert.equal(wrong.operation.action, "mark-wrong");
+    assert.equal(wrong.operation.question, "喝大水 练薄肌 睡大觉");
+    assert.equal(wrong.operation.lesson, "首倡者是孙浩然");
+  }
+
+  const correct = parseArgv(["memory", "mark-correct", "--question", "赵泠 回答数"]);
+  assert.equal(correct.kind, "memory");
+  if (correct.kind === "memory") {
+    assert.equal(correct.operation.action, "mark-correct");
+    assert.equal(correct.operation.question, "赵泠 回答数");
+  }
+
+  const list = parseArgv(["memory", "list"]);
+  assert.equal(list.kind, "memory");
+  if (list.kind === "memory") assert.equal(list.operation.action, "list");
+
+  // 无操作默认 list
+  const bare = parseArgv(["memory"]);
+  assert.equal(bare.kind, "memory");
+  if (bare.kind === "memory") assert.equal(bare.operation.action, "list");
+});
+
+test("memory：mark-wrong 缺 question / lesson 抛 UsageError", () => {
+  assert.throws(() => parseArgv(["memory", "mark-wrong", "--lesson", "x"]), UsageError);
+  assert.throws(() => parseArgv(["memory", "mark-wrong", "--question", "q"]), UsageError);
+});
+
+test("memory：markWrong/markCorrect/listEntries 在隔离目录里写读", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "lingming-memory-"));
+  const prevDir = process.env.LINGMING_MEMORY_DIR;
+  process.env.LINGMING_MEMORY_DIR = dir;
+  try {
+    const id = startTask("喝大水 练薄肌 睡大觉 最早提出者的学历");
+    endTask(id, { answer: "邵艾伦", tools: ["web_search"] });
+
+    markWrong("喝大水 练薄肌 睡大觉 最早提出者", "首倡者是孙浩然，不是邵艾伦");
+
+    let entries = listEntries();
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].outcome, "wrong");
+    assert.match(entries[0].lesson ?? "", /孙浩然/);
+
+    // 标记答对后，错题状态被清除
+    markCorrect("喝大水 练薄肌 睡大觉");
+    entries = listEntries();
+    assert.equal(entries[0].outcome, "correct");
+  } finally {
+    if (prevDir === undefined) delete process.env.LINGMING_MEMORY_DIR;
+    else process.env.LINGMING_MEMORY_DIR = prevDir;
+  }
 });

@@ -42,6 +42,11 @@ export type PresetAction =
   | { action: "export" }
   | { action: "import"; file: string };
 
+export type MemoryAction =
+  | { action: "list" }
+  | { action: "mark-wrong"; question: string; lesson: string }
+  | { action: "mark-correct"; question: string };
+
 export type Command =
   | { kind: "chat"; options: RunOptions }
   | { kind: "tui"; options: RunOptions }
@@ -56,6 +61,7 @@ export type Command =
   | { kind: "doctor"; json: boolean; strict: boolean; options: RunOptions }
   | { kind: "remote"; host: string; prompt?: string; options: RunOptions }
   | { kind: "preset"; operation: PresetAction; options: RunOptions }
+  | { kind: "memory"; operation: MemoryAction; options: RunOptions }
   | { kind: "help" }
   | { kind: "version" };
 
@@ -81,6 +87,8 @@ const VALUE_FLAGS = new Set([
   "preset",
   "prompt",
   "file",
+  "question",
+  "lesson",
 ]);
 
 interface FlagBag {
@@ -297,6 +305,46 @@ export function parseArgv(argv: readonly string[]): Command {
       if (rest.length > 0) throw new UsageError(`doctor 不接受位置参数：${rest.join(" ")}`);
       return { kind: "doctor", json: bool(flags, "json"), strict: bool(flags, "strict"), options };
 
+    case "memory": {
+      const [verb] = rest;
+      let operation: MemoryAction;
+      switch (verb) {
+        case undefined:
+        case "list":
+        case "ls":
+          operation = { action: "list" };
+          break;
+        case "mark-wrong":
+        case "wrong": {
+          const question = str(flags, "question") ?? rest.slice(1).join(" ").trim();
+          if (!question) {
+            throw new UsageError(
+              "memory mark-wrong 需要题目文本",
+              '例如 lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "别被薄肌教父带偏，首倡者是孙浩然"',
+            );
+          }
+          const lesson = str(flags, "lesson") ?? "";
+          if (!lesson) {
+            throw new UsageError("memory mark-wrong 需要 --lesson 经验文本", '例如 --lesson "首倡者是孙浩然（大一学生），不是邵艾伦"');
+          }
+          operation = { action: "mark-wrong", question, lesson };
+          break;
+        }
+        case "mark-correct":
+        case "correct": {
+          const question = str(flags, "question") ?? rest.slice(1).join(" ").trim();
+          if (!question) {
+            throw new UsageError("memory mark-correct 需要题目文本", '例如 lingming memory mark-correct --question "喝大水 练薄肌 睡大觉 最早提出者"');
+          }
+          operation = { action: "mark-correct", question };
+          break;
+        }
+        default:
+          throw new UsageError(`未知记忆操作 ${verb}`, "可用：list / mark-wrong / mark-correct");
+      }
+      return { kind: "memory", operation, options };
+    }
+
     case "remote": {
       const host = rest[0];
       if (!host) throw new UsageError("remote 需要目标主机", "例如 lingming remote 4090 --prompt \"检查 GPU 占用\"");
@@ -311,7 +359,7 @@ export function parseArgv(argv: readonly string[]): Command {
       return { kind: "version" };
 
     default:
-      throw new UsageError(`未知子命令 ${head}`, "可用：lingming / lingming tui / lingming preset / lingming prompt / lingming read / lingming doctor / lingming remote");
+      throw new UsageError(`未知子命令 ${head}`, "可用：lingming / lingming tui / lingming preset / lingming prompt / lingming read / lingming doctor / lingming remote / lingming memory");
   }
 }
 
@@ -327,6 +375,7 @@ export const HELP_TEXT = `lingming —— 由大模型驱动的网页爬取 agen
   lingming read <url>                       直接读一个网页并打印正文（不调用模型，不需要 key）
   lingming doctor                           检查 Node / 密钥 / 模型端点 / 目录 / 工具 / SSH
   lingming remote <host> [--prompt "<文本>"] 在远端执行任务（走 ssh，不带 --prompt 则开远端交互）
+  lingming memory [list|mark-wrong|mark-correct]  查看/维护任务记忆（跨轮错题经验）
 
 read 专用参数：
   --raw                   打印原始 HTML，不做正文提取
@@ -338,6 +387,10 @@ read 专用参数：
   --key <凭据>            临时凭据，走 Authorization: Bearer；不会出现在任何输出里
                           与 prompt 一起使用时进入评测模式：工作目录内跑完一题，
                           写出 trace.jsonl，并在 stdout 输出 <hb_result> 结果块
+
+memory 专用参数（维护跨轮错题经验）：
+  --question "<题目文本>"  要标记的题目（也可作为位置参数跟在操作后）
+  --lesson "<经验文本>"    mark-wrong 时写的一条可复用经验，供下一轮相似题注入
 
 通用参数：
   --model <name>          模型名，默认取 LINGMING_MODEL / DEEPSEEK_MODEL，再退到 deepseek-chat
@@ -372,4 +425,6 @@ read 专用参数：
   lingming prompt "搜索 agent 的最新进展，挑 3 条总结" --allow-host api.deepseek.com
   lingming remote 4090 --prompt "查看 GPU 状态并汇总"
   lingming --allow-host example.com --preset builtin:search-only
+  lingming memory list                                  # 查看已记录的任务记忆
+  lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "首倡者是孙浩然，不是邵艾伦"
 `;

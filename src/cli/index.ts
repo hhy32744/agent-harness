@@ -19,6 +19,7 @@ import { formatOutcome, runPromptTask, toJson } from "./prompt";
 import { formatDoctor, runDoctor } from "./doctor";
 import { buildRemoteCommand, buildSshArgv, runSsh } from "./remote";
 import { runBench } from "../bench/runner";
+import { listEntries, markCorrect, markWrong, type MemoryEntry } from "../bench/memory";
 import { describeError } from "../types";
 
 export interface CliIO {
@@ -78,6 +79,9 @@ export async function main(argv: readonly string[], options: CliOptions = {}): P
     case "preset":
       return runPresetCommand(command.operation, env, io, command.options.json);
 
+    case "memory":
+      return runMemoryCommand(command.operation, command.options.json, io);
+
     case "prompt":
       // 带 --baseurl/--key 时走评测通道：一题一进程，stdout 只留结果块
       if (command.bench) {
@@ -119,6 +123,65 @@ function assemble(options: RunOptions, env: NodeJS.ProcessEnv, io: CliIO): Assem
 function describeTarget(config: CliConfig): string {
   const hosts = config.hosts.length > 0 ? config.hosts.join(",") : "未限制";
   return `lingming ${version()} | model=${config.model} | endpoint=${config.baseUrl} | 主机=${hosts} | 工具=${config.tools.length}`;
+}
+
+const MEMORY_OUTCOME_LABEL: Record<MemoryEntry["outcome"], string> = {
+  unknown: "未判",
+  correct: "对",
+  wrong: "错",
+  error: "报错",
+  timeout: "超时",
+};
+
+/**
+ * `lingming memory`：查看/维护跨轮任务记忆，不需要模型 key。
+ * 平台不公开逐题对错，所以错题经验靠这里手动标记，下一轮相似题会自动注入。
+ */
+function runMemoryCommand(
+  operation: Extract<Command, { kind: "memory" }>["operation"],
+  json: boolean,
+  io: CliIO,
+): number {
+  switch (operation.action) {
+    case "list": {
+      const entries = listEntries();
+      if (json) {
+        io.out(JSON.stringify(entries, null, 2));
+        return EXIT_OK;
+      }
+      if (entries.length === 0) {
+        io.out("（暂无记忆条目）跑完评测后，用 lingming memory mark-wrong 标记错题，下一轮相似题会自动注入经验。");
+        return EXIT_OK;
+      }
+      for (const e of entries) {
+        const when = new Date(e.at).toLocaleString();
+        const label = MEMORY_OUTCOME_LABEL[e.outcome];
+        const tools = e.tools.length ? e.tools.join(",") : "—";
+        io.out(`[${label}] ${when}  #${e.id}`);
+        io.out(`  题目：${e.question.slice(0, 120)}${e.question.length > 120 ? "…" : ""}`);
+        if (e.lesson) io.out(`  经验：${e.lesson}`);
+        if (e.answer) io.out(`  答案：${e.answer.slice(0, 100)}${e.answer.length > 100 ? "…" : ""}`);
+        io.out(`  工具：${tools}${e.durationMs ? `  用时 ${(e.durationMs / 1000).toFixed(1)}s` : ""}`);
+        io.out("");
+      }
+      io.out(`共 ${entries.length} 条。目录：${process.env.LINGMING_MEMORY_DIR || "~/.lingming/memory"}`);
+      return EXIT_OK;
+    }
+
+    case "mark-wrong":
+      markWrong(operation.question, operation.lesson);
+      io.out(`已标记错题并写入经验。`);
+      io.out(`  题目：${operation.question.slice(0, 120)}`);
+      io.out(`  经验：${operation.lesson}`);
+      io.out("下一轮遇到相似题时会自动注入这条经验（不会注入旧答案）。");
+      return EXIT_OK;
+
+    case "mark-correct":
+      markCorrect(operation.question);
+      io.out(`已标记答对：${operation.question.slice(0, 120)}`);
+      io.out("若之前有这条题的错题标记，已清除，不再注入错题经验。");
+      return EXIT_OK;
+  }
 }
 
 async function runChatCommand(options: RunOptions, env: NodeJS.ProcessEnv, io: CliIO): Promise<number> {

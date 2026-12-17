@@ -270,13 +270,33 @@ function derivedLesson(outcome: MemoryEntry["outcome"]): string {
   }
 }
 
-/** 人工标记错题并写一条可复用经验（平台不公开对错，需手动） */
-export function markWrong(question: string, lesson: string): void {
+/** 按题目文本找最匹配的一条记忆（相似度达到阈值才返回，否则 null） */
+function findBest(question: string): { e: MemoryEntry; score: number } | null {
   const entries = loadEntries();
   const q = tokenize(question);
-  const best = entries
+  const scored = entries
     .map((e) => ({ e, score: cosine(q, tokenize(e.question)) }))
-    .sort((a, b) => b.score - a.score)[0];
-  const id = best && best.score >= SIMILARITY_THRESHOLD ? best.e.id : `${Date.now()}-manual`;
+    .sort((a, b) => b.score - a.score);
+  const best = scored[0];
+  if (!best || best.score < SIMILARITY_THRESHOLD) return null;
+  return best;
+}
+
+/** 人工标记错题并写一条可复用经验（平台不公开对错，需手动） */
+export function markWrong(question: string, lesson: string): void {
+  const best = findBest(question);
+  const id = best ? best.e.id : `${Date.now()}-manual`;
   append({ type: "feedback", id, at: Date.now(), outcome: "wrong", lesson: sanitize(lesson, 1500) });
+}
+
+/** 人工标记答对：清除这条题目的 wrong/error 状态，避免下一轮误注入错题经验 */
+export function markCorrect(question: string): void {
+  const best = findBest(question);
+  if (!best) return;
+  append({ type: "feedback", id: best.e.id, at: Date.now(), outcome: "correct" });
+}
+
+/** 列出所有记忆条目（按时间倒序），供 CLI 展示 */
+export function listEntries(): MemoryEntry[] {
+  return loadEntries().sort((a, b) => b.at - a.at);
 }
