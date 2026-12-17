@@ -784,6 +784,12 @@ test("memory：parseArgv 解析 mark-wrong / mark-correct / list", () => {
   const bare = parseArgv(["memory"]);
   assert.equal(bare.kind, "memory");
   if (bare.kind === "memory") assert.equal(bare.operation.action, "list");
+
+  // --help / help 显式展示 memory 专用帮助
+  const help1 = parseArgv(["memory", "--help"]);
+  assert.equal(help1.kind, "memory-help");
+  const help2 = parseArgv(["memory", "help"]);
+  assert.equal(help2.kind, "memory-help");
 });
 
 test("memory：mark-wrong 缺 question / lesson 抛 UsageError", () => {

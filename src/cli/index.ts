@@ -7,7 +7,7 @@
 import type { LLMClient } from "../llm/types";
 import type { Scope } from "../scope";
 import type { ToolDefinition } from "../tools/types";
-import { HELP_TEXT, UsageError, parseArgv, version, type Command, type RunOptions } from "./args";
+import { HELP_TEXT, MEMORY_HELP_TEXT, UsageError, parseArgv, version, type Command, type RunOptions } from "./args";
 import { MissingApiKeyError, createLLM, createScope, createTools, resolveConfig, type CliConfig } from "./config";
 import { createReadlineIO, runChat } from "./chat";
 import { createTuiIO, runTui } from "../tui";
@@ -81,6 +81,10 @@ export async function main(argv: readonly string[], options: CliOptions = {}): P
 
     case "memory":
       return runMemoryCommand(command.operation, command.options.json, io);
+
+    case "memory-help":
+      io.out(MEMORY_HELP_TEXT);
+      return EXIT_OK;
 
     case "prompt":
       // 带 --baseurl/--key 时走评测通道：一题一进程，stdout 只留结果块

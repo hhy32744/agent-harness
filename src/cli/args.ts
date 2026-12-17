@@ -62,6 +62,7 @@ export type Command =
   | { kind: "remote"; host: string; prompt?: string; options: RunOptions }
   | { kind: "preset"; operation: PresetAction; options: RunOptions }
   | { kind: "memory"; operation: MemoryAction; options: RunOptions }
+  | { kind: "memory-help" }
   | { kind: "help" }
   | { kind: "version" };
 
@@ -306,6 +307,8 @@ export function parseArgv(argv: readonly string[]): Command {
       return { kind: "doctor", json: bool(flags, "json"), strict: bool(flags, "strict"), options };
 
     case "memory": {
+      // `lingming memory --help` 或 `lingming memory help`：显式展示 memory 专用帮助
+      if (bool(flags, "help") || rest[0] === "help") return { kind: "memory-help" };
       const [verb] = rest;
       let operation: MemoryAction;
       switch (verb) {
@@ -427,4 +430,30 @@ memory 专用参数（维护跨轮错题经验）：
   lingming --allow-host example.com --preset builtin:search-only
   lingming memory list                                  # 查看已记录的任务记忆
   lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "首倡者是孙浩然，不是邵艾伦"
+`;
+
+export const MEMORY_HELP_TEXT = `lingming memory —— 查看/维护跨轮任务记忆
+
+平台不公开逐题对错，所以错题经验靠这里手动标记；下一轮遇到相似题时，
+agent 会自动注入一条 [Past task notes] 经验（只注入经验，不注入旧答案）。
+
+用法：
+  lingming memory list                          列出全部记忆条目（按时间倒序）
+  lingming memory mark-wrong --question "<题>" --lesson "<经验>"
+                                               标记错题，并写一条可复用经验
+  lingming memory mark-correct --question "<题>"  标记答对，清除该题的错题状态
+
+参数：
+  --question "<题目文本>"  要标记的题目；也可不写 --question，直接把题目文本跟在操作后
+  --lesson "<经验文本>"    mark-wrong 必填：一句「这次为什么错、下次该怎么答」的经验
+  --json                   list 时输出机器可读 JSON
+
+说明：
+  记忆存于 ~/.lingming/memory/tasks.jsonl（可用 LINGMING_MEMORY_DIR 换目录），
+  LINGMING_MEMORY=0 可整体关闭记忆功能。
+
+示例：
+  lingming memory list
+  lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "首倡者是孙浩然（大一学生），不是邵艾伦"
+  lingming memory mark-correct --question "赵泠 回答数"
 `;
