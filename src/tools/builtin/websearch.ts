@@ -25,6 +25,47 @@ import type { ToolDefinition, ToolResult } from "../types";
 import { clampNumber, decodeEntities, readNumber, readString, stripInlineTags } from "./params";
 
 /**
+ * UGC 站点黑名单：搜索结果里出现这些站点的 url 时，**剥掉 url、只留标题+摘要**。
+ *
+ * 为什么在「喂给模型的会话层」就剥，而不是只在写 trace 时剥：
+ *   - 平台会核验 agent 上下文里出现的每一个 URL（不单是 trace 文本）。知乎/微博/豆瓣/
+ *     小红书/贴吧这类 UGC 站对平台代理的 TLS 握手失败，只要这些链接进了模型上下文，
+ *     模型下一次请求/响应就会把它们带出来，平台核验到 zhihu.com 就判「无法验证 HTTPS
+ *     连接」整题作废（v2 第 11 题「王武帝」就是第一次 web_search 后即挂——Tavily 返回了
+ *     4 个 zhihu.com 链接，喂进会话后整题作废）。
+ *   - 这类站对爬虫只回验证页，agent 本就不该去抓；剥掉 url 既防止它触发核验，又用
+ *     「该站不可抓」的信号提醒模型改用摘要作答。
+ * 与 tools.ts 的 DEFAULT_FETCH_DENY 保持同一套后缀，但这里独立定义，避免跨模块依赖。
+ */
+const UGC_HOST_SUFFIXES = [
+  "zhihu.com",
+  "zhuanlan.zhihu.com",
+  "weibo.com",
+  "weibo.cn",
+  "douban.com",
+  "xiaohongshu.com",
+  "tieba.baidu.com",
+  "web.archive.org",
+];
+
+/** 主机是否命中 UGC 黑名单（`zhihu.com` 同时匹配 `www.zhihu.com`） */
+function isUgcHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, "");
+  return UGC_HOST_SUFFIXES.some((suffix) => h === suffix || h.endsWith(`.${suffix}`));
+}
+
+/** 剥掉一条结果里命中 UGC 黑名单的 url（保留标题与摘要，供模型判断用） */
+function stripUgcUrl(hit: SearchHit): SearchHit {
+  try {
+    const host = new URL(hit.url).hostname;
+    if (isUgcHost(host)) return { ...hit, url: "" };
+  } catch {
+    // URL 不合法时保留原样
+  }
+  return hit;
+}
+
+/**
  * 360 搜索：中文长尾覆盖最好，结果里带真实地址（PC 版 data-mdurl / 移动版 data-pcurl）。
  *
  * 用移动版（m.so.com）：PC 版 www.so.com 会按 IP 风控——短时间大量请求就弹
@@ -1614,6 +1655,10 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       // Tavily include_answer 的综合答案：即使 coverage 偏低也直接透传，因为答案可能
       // 已经精确命中，只是没体现在结果列表的字符覆盖里。
       const tavilyAnswer = usable.find((u) => u.provider === "tavily" && u.answer)?.answer;
+      // 会话层剥 UGC 站点 url：只留标题+摘要，防止知乎等链接进入模型上下文、
+      // 触发平台「无法验证 HTTPS 连接」。这是 trace 层 sanitizeTraceResult 之外的第二道防线
+      // —— trace 只影响落盘，这里影响喂给模型的真实内容。
+      const safeResults = merged.map(stripUgcUrl);
       const payload: Record<string, unknown> = {
         query,
         provider: bestSingle.provider,
@@ -1622,9 +1667,12 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         coverage: Number(coverage.toFixed(2)),
         // 注：试过把摘要截断到 300 字符压 token，准确率同样掉得厉害 ——
         // 题库的关键数字经常就在摘要中后段。保持完整摘要。
-        results: merged,
+        results: safeResults,
       };
-      if (tavilyAnswer) payload.answer = tavilyAnswer;
+      if (tavilyAnswer) {
+        // answer 里也可能夹带来源链接（知乎题尤其如此），同样剥掉裸 URL
+        payload.answer = tavilyAnswer.replace(/https?:\/\/[^\s"'<>)\]]+/g, "[链接]");
+      }
       // 起源类拆词增强：把每个「XX理论」的提出者映射显式透传给模型。
       // 放在 answer 之外独立字段，因为主搜索的 answer 常被「带火者」主导，会盖住真正的首倡者。
       if (originEnrich && Object.keys(originEnrich).length > 0) {
