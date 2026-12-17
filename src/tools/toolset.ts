@@ -19,6 +19,8 @@ export interface ToolsetOptions {
   searchProvider?: SearchProvider | "auto";
   /** Tavily API key；显式传入时优先于环境变量 LINGMING_TAVILY_KEY */
   searchApiKey?: string;
+  /** Firecrawl API key（`fc-` 前缀）；显式传入时优先于环境变量 LINGMING_FIRECRAWL_KEY */
+  searchFirecrawlKey?: string;
   /** 便于测试注入 fetch */
   fetchImpl?: typeof fetch;
 }
@@ -33,6 +35,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
             endpoint: options.searchEndpoint,
             provider: options.searchProvider,
             apiKey: options.searchApiKey,
+            firecrawlKey: options.searchFirecrawlKey,
             fetchImpl: options.fetchImpl,
           }),
         );

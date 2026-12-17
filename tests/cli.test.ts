@@ -33,6 +33,7 @@ import {
   normalizeProvider,
   parseBaiduHtml,
   parseDuckDuckGoHtml,
+  parseFirecrawlJson,
   parseQkHtml,
   parseSearchHtml,
   parseSoHtml,
@@ -820,4 +821,48 @@ test("memory：markWrong/markCorrect/listEntries 在隔离目录里写读", asyn
     if (prevDir === undefined) delete process.env.LINGMING_MEMORY_DIR;
     else process.env.LINGMING_MEMORY_DIR = prevDir;
   }
+});
+
+// ---- Firecrawl 后端 ----
+test("firecrawl：parseFirecrawlJson 解析 v2 data.web 结构", () => {
+  const json = {
+    success: true,
+    data: {
+      web: [
+        { url: "https://example.com/a", title: "标题A", description: "摘要A" },
+        { url: "https://example.com/b", title: "标题B", markdown: "正文B，没有 description" },
+        { url: "bad-url", title: "无 http 前缀，应被丢弃", description: "x" },
+        { url: "https://example.com/c", title: "", description: "空标题丢弃" },
+      ],
+    },
+  };
+  const hits = parseFirecrawlJson(json, 10);
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0].title, "标题A");
+  assert.equal(hits[0].snippet, "摘要A");
+  assert.equal(hits[1].snippet, "正文B，没有 description"); // 缺 description 退 markdown
+});
+
+test("firecrawl：parseFirecrawlJson 空/畸形输入返回空", () => {
+  assert.equal(parseFirecrawlJson(null, 5).length, 0);
+  assert.equal(parseFirecrawlJson({ data: { web: "not-array" } }, 5).length, 0);
+  assert.equal(parseFirecrawlJson({}, 5).length, 0);
+});
+
+test("firecrawl：normalizeProvider 识别 firecrawl/fc", () => {
+  assert.equal(normalizeProvider("firecrawl"), "firecrawl");
+  assert.equal(normalizeProvider("fc"), "firecrawl");
+});
+
+test("firecrawl：resolveSearchChain 配了 firecrawl key 时与 tavily 并行进链", () => {
+  const both = resolveSearchChain({ query: "喝大水 练薄肌", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(both.slice(0, 2), ["tavily", "firecrawl"]);
+  assert.ok(both.includes("so"));
+
+  const onlyFc = resolveSearchChain({ query: "喝大水", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(onlyFc.slice(0, 1), ["firecrawl"]);
+
+  // 显式指定 firecrawl：只查它，不偷偷换
+  const explicit = resolveSearchChain({ provider: "firecrawl", query: "x", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(explicit, ["firecrawl"]);
 });

@@ -96,6 +96,8 @@ export const BAIDU_ENDPOINT = "https://www.baidu.com/s";
 export const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 /** Tavily 搜索 API：返回结构化 JSON，需要 key */
 export const TAVILY_ENDPOINT = "https://api.tavily.com/search";
+/** Firecrawl 搜索 API（v2）：返回结构化 JSON，需要 key（`fc-` 前缀） */
+export const FIRECRAWL_ENDPOINT = "https://api.firecrawl.dev/v2/search";
 /**
  * 神马搜索（阿里 / UC）：移动端结果页，模板类名带 `qk-` 前缀。
  *
@@ -128,7 +130,7 @@ const BROWSER_UA =
 const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
-export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "duckduckgo" | "tavily" | "custom";
+export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "duckduckgo" | "tavily" | "firecrawl" | "custom";
 
 export interface SearchHit {
   title: string;
@@ -143,6 +145,8 @@ export interface WebSearchOptions {
   provider?: SearchProvider | "auto";
   /** Tavily API key；不传则取 LINGMING_TAVILY_KEY */
   apiKey?: string;
+  /** Firecrawl API key（`fc-` 前缀）；不传则取 LINGMING_FIRECRAWL_KEY */
+  firecrawlKey?: string;
   /** 便于测试注入；默认用全局 fetch */
   fetchImpl?: typeof fetch;
   userAgent?: string;
@@ -194,6 +198,34 @@ export function parseTavilyJson(json: unknown, limit: number): SearchHit[] {
     .sort((a, b) => b.score - a.score || a.i - b.i)
     .slice(0, limit)
     .map((s) => s.hit);
+}
+
+/**
+ * Firecrawl v2 搜索响应：{success, data:{web:[{url,title,description,markdown?}]}}。
+ *
+ * description 是默认返回的摘要；若请求里开了 scrapeOptions.formats=[markdown]，
+ * 每条还会带 markdown 正文。这里把 description 当 snippet（缺 description 时退 markdown 前 400 字），
+ * 保证即使不开 scrape 也有摘要可用。Firecrawl 不返回每条 score，按返回顺序保留。
+ */
+export function parseFirecrawlJson(json: unknown, limit: number): SearchHit[] {
+  if (!json || typeof json !== "object") return [];
+  const data = (json as { data?: unknown }).data;
+  if (!data || typeof data !== "object") return [];
+  const web = (data as { web?: unknown }).web;
+  if (!Array.isArray(web)) return [];
+  const out: SearchHit[] = [];
+  for (const item of web) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as { url?: unknown; title?: unknown; description?: unknown; markdown?: unknown };
+    const url = typeof r.url === "string" ? r.url : "";
+    const title = typeof r.title === "string" ? r.title : "";
+    if (!/^https?:\/\//i.test(url) || !title) continue;
+    let snippet = typeof r.description === "string" ? r.description : "";
+    if (!snippet && typeof r.markdown === "string") snippet = r.markdown.slice(0, 400);
+    out.push({ title, url, snippet });
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 // ============ 解析器 ============
@@ -829,6 +861,7 @@ interface ProviderPlan {
 function planFor(provider: SearchProvider, options: {
   endpoint?: string;
   apiKey?: string;
+  firecrawlKey?: string;
   userAgent: string;
   parse?: (html: string, limit: number) => SearchHit[];
 }): ProviderPlan {
@@ -920,6 +953,20 @@ function planFor(provider: SearchProvider, options: {
           ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
         },
       };
+    case "firecrawl":
+      return {
+        provider,
+        endpoint: FIRECRAWL_ENDPOINT,
+        method: "POST",
+        url: () => FIRECRAWL_ENDPOINT,
+        // Firecrawl 与 Tavily 同为 API 型后端：走 Bearer 鉴权，返回干净 JSON，
+        // 不触发 HTML 引擎那类「结果里带目标站链接 → 抓正文撞证书核验」的问题。
+        headers: {
+          "content-type": "application/json",
+          "user-agent": ua,
+          ...(options.firecrawlKey ? { authorization: `Bearer ${options.firecrawlKey}` } : {}),
+        },
+      };
     case "custom":
     default: {
       const endpoint = options.endpoint ?? DEFAULT_SEARCH_ENDPOINT;
@@ -946,6 +993,7 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
   if (v === "baidu") return "baidu";
   if (v === "ddg" || v === "duckduckgo" || v === "duck") return "duckduckgo";
   if (v === "tavily") return "tavily";
+  if (v === "firecrawl" || v === "fc") return "firecrawl";
   if (v === "custom" || v === "html") return "custom";
   return "auto";
 }
@@ -961,6 +1009,7 @@ export function resolveSearchChain(input: {
   query: string;
   endpoint?: string;
   apiKey?: string;
+  firecrawlKey?: string;
 }): SearchProvider[] {
   if (input.endpoint) return ["custom"];
   const provider = input.provider ?? "auto";
@@ -974,7 +1023,12 @@ export function resolveSearchChain(input: {
   // 需要时仍可显式 provider=duckduckgo 指定。
   const en: SearchProvider[] = ["bing", "so"];
   const chain = hasCjk(input.query) ? zh : en;
-  return input.apiKey ? ["tavily", ...chain] : chain;
+  // API 型后端（Tavily / Firecrawl）优先，且两者可同时进链（并行合并），
+  // 后面再接 HTML 引擎兜底。注意：auto 时若只配了 Firecrawl 也进链。
+  const apiBackends: SearchProvider[] = [];
+  if (input.apiKey) apiBackends.push("tavily");
+  if (input.firecrawlKey) apiBackends.push("firecrawl");
+  return [...apiBackends, ...chain];
 }
 
 
@@ -1005,6 +1059,7 @@ export interface AttemptInput {
   userAgent: string;
   endpoint?: string;
   apiKey?: string;
+  firecrawlKey?: string;
   parse?: (html: string, limit: number) => SearchHit[];
   signal?: AbortSignal;
   /** 结果页码，1 起；目前只有 360 支持 */
@@ -1020,6 +1075,7 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
   const plan = planFor(input.name, {
     endpoint: input.endpoint,
     apiKey: input.apiKey,
+    firecrawlKey: input.firecrawlKey,
     userAgent: input.userAgent,
     parse: input.parse,
   });
@@ -1047,12 +1103,28 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
             signal: controller.signal,
             redirect: "follow",
           })
-        : await input.fetchImpl(plan.url(input.query, input.page), {
-            method: "GET",
-            headers: plan.headers,
-            signal: controller.signal,
-            redirect: "follow",
-          });
+        : input.name === "firecrawl"
+          ? await input.fetchImpl(plan.endpoint, {
+              method: "POST",
+              headers: plan.headers,
+              // Firecrawl v2：sources 指定 web；enrichment 关闭以省额度；country 设 cn 利于中文题。
+              // 不开 scrapeOptions（默认只拿 url/title/description），正文摘要已够 accuracy@1 用，
+              // 需要完整正文时模型再 web_fetch（避免每条结果都花额外 scrape 额度）。
+              body: JSON.stringify({
+                query: input.query,
+                limit: input.limit,
+                sources: [{ type: "web" }],
+                enrichment: false,
+              }),
+              signal: controller.signal,
+              redirect: "follow",
+            })
+          : await input.fetchImpl(plan.url(input.query, input.page), {
+              method: "GET",
+              headers: plan.headers,
+              signal: controller.signal,
+              redirect: "follow",
+            });
 
     if (!resp.ok) {
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `HTTP ${resp.status} ${resp.statusText}`.trim() };
@@ -1061,8 +1133,8 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
     const body = await resp.text();
     // HTTP 200 但 body 是空的：实测 www.bing.com 常态如此，严格说不是"没解析出结果"，
     // 而是这次请求根本没拿到页面，错误信息要如实说，模型才知道该换后端而不是换关键词。
-    // 只对 HTML 后端做空页面判定：Tavily 是 JSON，结果少的时候本来就可能只有几十字节
-    if (input.name !== "tavily" && body.trim().length < 64) {
+    // 只对 HTML 后端做空页面判定：Tavily/Firecrawl 是 JSON，结果少的时候本来就可能只有几十字节
+    if (input.name !== "tavily" && input.name !== "firecrawl" && body.trim().length < 64) {
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `返回空页面（${body.length} 字节）` };
     }
     if (plan.blockedBy?.test(body.slice(0, 20000))) {
@@ -1078,6 +1150,13 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
         // include_answer=true 时 Tavily 会返回一段综合答案，直接透传给模型，
         // 很多 accuracy@1 的关键数字/日期就写在里面，比再抓正文省一轮。
         if (typeof json.answer === "string" && json.answer.trim()) tavilyAnswer = json.answer;
+      } catch {
+        return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
+      }
+    } else if (input.name === "firecrawl") {
+      try {
+        const json = JSON.parse(body);
+        hits = parseFirecrawlJson(json, input.limit).slice(0, input.limit);
       } catch {
         return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
       }
@@ -1331,6 +1410,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
   const provider =
     options.provider ?? normalizeProvider(process.env.LINGMING_SEARCH_PROVIDER);
   const apiKey = options.apiKey ?? process.env.LINGMING_TAVILY_KEY;
+  const firecrawlKey = options.firecrawlKey ?? process.env.LINGMING_FIRECRAWL_KEY;
   const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = options.userAgent ?? BROWSER_UA;
   const minCoverage = options.minCoverage ?? 0.35;
@@ -1351,6 +1431,9 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
    */
   let tavilyBlocked: string | undefined;
   const TAVILY_FATAL = /^HTTP (401|402|403|429|432)\b/;
+  // Firecrawl 同样按凭据/额度级错误熔断（401/402/403/429），与 Tavily 同套策略
+  let firecrawlBlocked: string | undefined;
+  const FIRECRAWL_FATAL = /^HTTP (401|402|403|429)\b/;
 
   /**
    * 被反爬拦过的引擎，本次运行内不再尝试。
@@ -1395,13 +1478,17 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         query,
         endpoint,
         apiKey,
+        firecrawlKey,
       });
-      const alive = (p: SearchProvider) => !(p === "tavily" && tavilyBlocked) && !blockedEngines.has(p);
+      const alive = (p: SearchProvider) =>
+        !(p === "tavily" && tavilyBlocked) &&
+        !(p === "firecrawl" && firecrawlBlocked) &&
+        !blockedEngines.has(p);
       let chain = fullChain.filter(alive);
       if (chain.length === 0) {
         // 全被熔断：风控通常会自动解除，宁可再试一次也不要直接返回空
         blockedEngines.clear();
-        chain = fullChain.filter((p) => !(p === "tavily" && tavilyBlocked));
+        chain = fullChain.filter((p) => !(p === "tavily" && tavilyBlocked) && !(p === "firecrawl" && firecrawlBlocked));
       }
       const started = Date.now();
       ctx.logger("search.start", { query, limit, providers: chain, minCoverage });
@@ -1418,6 +1505,12 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       if (chain.includes("tavily") && !apiKey) {
         return {
           content: "[search] 已选 tavily 后端但缺少 API key：请设置 LINGMING_TAVILY_KEY，或改用 auto / so / bing。",
+          isError: true,
+        };
+      }
+      if (chain.includes("firecrawl") && !firecrawlKey) {
+        return {
+          content: "[search] 已选 firecrawl 后端但缺少 API key：请设置 LINGMING_FIRECRAWL_KEY，或改用 auto / so / bing。",
           isError: true,
         };
       }
@@ -1451,32 +1544,44 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
        * 返回的结果里带着一堆目标站链接，后续抓正文时容易撞上这个 bug。Tavily 是 API
        * 型后端，走 Amazon RSA 证书、返回干净 JSON，不触发核验问题。
        *
-       * 所以一旦配了 Tavily key 就让它**独占**：先只打 Tavily，成功就返回，不再并行
-       * 打 HTML 引擎（省 token、也彻底绕开证书 bug）；只有 Tavily 失败（额度/限流/熔断）
-       * 时才回退并行打 HTML 引擎兜底。
+       * 所以一旦配了 API 后端 key（Tavily / Firecrawl）就让它们**优先**：并行打所有
+       * 配了 key 的 API 后端（Tavily + Firecrawl 并行合并，扩大召回面），只要其中任一
+       * 成功就返回，不再并行打 HTML 引擎（省 token、也彻底绕开证书 bug）；只有 API 后端
+       * 全部失败（额度/限流/熔断）时才回退并行打 HTML 引擎兜底。
        */
-      const tavilyFirst = chain.includes("tavily");
+      const apiBackends = chain.filter((p) => p === "tavily" || p === "firecrawl");
       let outcomes: SearchAttempt[];
       // 起源类多词并列题的拆词增强结果：{ 「大水理论」: 「孙浩然（大水教父）…」, ... }
       // 独立于 mergeHits 的覆盖率排序透传给模型，避免真正的首倡者被高声量的「带火者」埋掉。
       let originEnrich: Record<string, string> | undefined;
-      if (tavilyFirst) {
-        const t = await attemptProvider({
-          name: "tavily",
-          query,
-          limit,
-          timeoutMs,
-          fetchImpl,
-          userAgent,
-          endpoint,
-          apiKey,
-          parse: options.parse,
-          signal: ctx.signal,
-        });
-        if (t.hits.length > 0) {
-          // Tavily 成功：独占返回，不碰 HTML 引擎
-          outcomes = [t];
-          ctx.logger("search.tavily.first", { query, hits: t.hits.length, answer: !!t.answer });
+      if (apiBackends.length > 0) {
+        // 并行打所有 API 后端（Tavily + Firecrawl），互不阻塞，结果统一进 outcomes 合并
+        const apiAttempts = await Promise.all(
+          apiBackends.map((name) =>
+            attemptProvider({
+              name,
+              query,
+              limit,
+              timeoutMs,
+              fetchImpl,
+              userAgent,
+              endpoint,
+              apiKey,
+              firecrawlKey,
+              parse: options.parse,
+              signal: ctx.signal,
+            }),
+          ),
+        );
+        const succeeded = apiAttempts.filter((a) => a.hits.length > 0);
+        if (succeeded.length > 0) {
+          // 至少一个 API 后端成功：用 API 结果（已并行合并），不碰 HTML 引擎
+          outcomes = succeeded;
+          ctx.logger("search.api.first", {
+            query,
+            backends: succeeded.map((s) => s.provider),
+            hits: succeeded.reduce((n, s) => n + s.hits.length, 0),
+          });
 
           // 起源类 + 多词并列：对每个口号词分别补搜「XX理论 提出者」。
           // 原因：题面原词（「喝大水 练薄肌 睡大觉」）搜索引擎只召回养生科普/带火者，
@@ -1551,24 +1656,35 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             }
           }
         } else {
-          // Tavily 失败：若是凭据级错误（401/402/403/429/432）立即熔断，本次运行内不再尝试
-          if (t.reason && TAVILY_FATAL.test(t.reason) && !tavilyBlocked) {
-            tavilyBlocked = t.reason;
-            ctx.logger("search.tavily.disabled", { reason: t.reason });
+          // API 后端全失败：对凭据级错误分别熔断（Tavily 401/402/403/429/432，
+          // Firecrawl 401/402/403/429），本次运行内不再尝试对应后端
+          for (const a of apiAttempts) {
+            if (a.reason && TAVILY_FATAL.test(a.reason) && a.provider === "tavily" && !tavilyBlocked) {
+              tavilyBlocked = a.reason;
+              ctx.logger("search.tavily.disabled", { reason: a.reason });
+            }
+            if (a.reason && FIRECRAWL_FATAL.test(a.reason) && a.provider === "firecrawl" && !firecrawlBlocked) {
+              firecrawlBlocked = a.reason;
+              ctx.logger("search.firecrawl.disabled", { reason: a.reason });
+            }
           }
           // 回退并行打 HTML 引擎
-          const htmlChain = chain.filter((p) => p !== "tavily");
+          const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl");
           outcomes = await Promise.all(
             htmlChain.map((name) =>
-              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal }),
+              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal }),
             ),
           );
-          ctx.logger("search.tavily.fallback", { query, reason: t.reason, html: htmlChain });
+          ctx.logger("search.api.fallback", {
+            query,
+            reasons: apiAttempts.map((a) => `${a.provider}=${a.reason ?? "无结果"}`),
+            html: htmlChain,
+          });
         }
       } else {
         outcomes = await Promise.all(
           chain.map((name) =>
-            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal }),
+            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal }),
           ),
         );
       }
@@ -1586,11 +1702,16 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           ctx.logger("search.engine.blocked", { provider: o.provider, reason: o.reason });
         }
       }
-      // Tavily 凭据被拉黑 / 额度耗尽时熔断：后续检索直接走 HTML 引擎，不再白打一次
+      // 凭据被拉黑 / 额度耗尽时熔断：后续检索直接走别的引擎，不再白打一次
       const deadTavily = outcomes.find((o) => o.provider === "tavily" && o.reason && TAVILY_FATAL.test(o.reason));
       if (deadTavily && !tavilyBlocked) {
         tavilyBlocked = deadTavily.reason;
         ctx.logger("search.tavily.disabled", { reason: deadTavily.reason });
+      }
+      const deadFirecrawl = outcomes.find((o) => o.provider === "firecrawl" && o.reason && FIRECRAWL_FATAL.test(o.reason));
+      if (deadFirecrawl && !firecrawlBlocked) {
+        firecrawlBlocked = deadFirecrawl.reason;
+        ctx.logger("search.firecrawl.disabled", { reason: deadFirecrawl.reason });
       }
       // 第二页：同一后端的补充召回，既不算变体（不降权）也不构成跨引擎共识
       const deepHits = deepOutcomes

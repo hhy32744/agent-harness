@@ -417,6 +417,7 @@ memory 专用参数（维护跨轮错题经验）：
   LINGMING_SEARCH_PROVIDER             web_search 后端：auto/so(360)/bing/baidu/duckduckgo/tavily（默认 auto）
   LINGMING_SEARCH_ENDPOINT             自定义 HTML 搜索页地址（SearXNG 等），设了就不再走内置引擎链
   LINGMING_TAVILY_KEY                  Tavily API key；配了就优先用 Tavily（结果更稳，需额度）
+  LINGMING_FIRECRAWL_KEY               Firecrawl API key（fc- 前缀）；配了就与 Tavily 并行合并扩大召回
   LINGMING_HOME                        配置目录，预设存 $LINGMING_HOME/presets.json，默认 ~/.lingming
   LINGMING_PRESET                      默认预设 id（也可用 --preset 覆盖）
   LINGMING_REMOTE_BIN                  remote 子命令在远端执行的命令名，默认 lingming

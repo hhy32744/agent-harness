@@ -13,6 +13,7 @@ export {
   parseDuckDuckGoHtml,
   parseQkHtml,
   parseTavilyJson,
+  parseFirecrawlJson,
   hitCoverage,
   coverageOf,
   blockCoverage,
@@ -32,6 +33,7 @@ export {
   DEFAULT_SEARCH_ENDPOINT,
   DUCKDUCKGO_ENDPOINT,
   TAVILY_ENDPOINT,
+  FIRECRAWL_ENDPOINT,
 } from "./builtin/websearch";
 export type { SearchHit, SearchProvider, SearchAttempt, MergeOptions, WebSearchOptions } from "./builtin/websearch";
 export { createToolset, DEFAULT_TOOL_NAMES } from "./toolset";

@@ -329,6 +329,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     // 一旦有 key，web_search 会优先走 Tavily（API 型、干净 JSON、RSA 证书），绕开 runner 对
     // HTML 站点的证书核验 bug。
     searchApiKey: pick(env.LINGMING_TAVILY_KEY),
+    // Firecrawl key：同样 API 型后端，与 Tavily 并行合并扩大召回面。
+    searchFirecrawlKey: pick(env.LINGMING_FIRECRAWL_KEY),
     fetchImpl,
   });
   // 产物回调必须在构造时传入，所以这里先建表、再建"带记账"的文件工具
