@@ -1412,13 +1412,18 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           if (isOriginQuery(query)) {
             const words = splitOriginWords(query);
             if (words.length >= 2) {
+              // 两个角度并行，互相印证：
+              //   1) 逐词「XX理论 提出者」—— 找到每个子概念各自的提出者（候选表左列）；
+              //   2) 整句「口号 是谁说的/提出」—— 找到把整套口号成套喊出的人（候选表右列）。
+              // 只有角度 2 能命中「成套讲出者」，角度 1 单独会漏掉真正的首倡者。
               const theoryQueries = words.map((w) => `${toTheoryWord(w)} 提出者`);
+              const wholeQuery = `${scoreQuery(query)} 是谁说的`;
               const enrichAttempts = await Promise.all(
-                theoryQueries.map((q) =>
+                [...theoryQueries, wholeQuery].map((q) =>
                   attemptProvider({
                     name: "tavily",
                     query: q,
-                    limit: 2,
+                    limit: 3,
                     timeoutMs,
                     fetchImpl,
                     userAgent,
@@ -1431,17 +1436,27 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               );
               const map: Record<string, string> = {};
               enrichAttempts.forEach((a, idx) => {
-                if (a.answer) {
-                  map[theoryQueries[idx]] = a.answer;
-                } else if (a.hits.length > 0) {
-                  // 没有综合答案时，退回用「首条标题 + 摘要」拼一句，仍能给模型提供提出者线索
-                  const h = a.hits[0];
-                  map[theoryQueries[idx]] = `${h.title}：${h.snippet}`.slice(0, 240);
+                const key = idx < theoryQueries.length ? theoryQueries[idx] : wholeQuery;
+                // Tavily advanced 的 content 已是正文段落：把 answer + 前 2 条正文都收进来，
+                // 相当于内嵌一次「预读正文」，关键主体/学历/数字往往就写在正文段里，
+                // 不必让模型再单独 web_fetch 一轮（省 token、也绕开 HTML 站的证书核验）。
+                const parts: string[] = [];
+                if (a.answer) parts.push(a.answer);
+                for (const h of a.hits.slice(0, 2)) {
+                  const line = h.snippet ? `${h.title}：${h.snippet}` : h.title;
+                  if (line) parts.push(line);
                 }
+                if (parts.length > 0) map[key] = parts.join(" | ").slice(0, 360);
               });
               if (Object.keys(map).length > 0) {
                 originEnrich = map;
-                ctx.logger("search.origin.enrich", { query, words, theories: Object.keys(map) });
+                ctx.logger("search.origin.enrich", {
+                  query,
+                  words,
+                  theories: theoryQueries,
+                  whole: wholeQuery,
+                  keys: Object.keys(map),
+                });
               }
             }
           }
