@@ -854,15 +854,30 @@ test("firecrawl：normalizeProvider 识别 firecrawl/fc", () => {
   assert.equal(normalizeProvider("fc"), "firecrawl");
 });
 
-test("firecrawl：resolveSearchChain 配了 firecrawl key 时与 tavily 并行进链", () => {
-  const both = resolveSearchChain({ query: "喝大水 练薄肌", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(both.slice(0, 2), ["tavily", "firecrawl"]);
-  assert.ok(both.includes("so"));
+test("firecrawl：热梗/起源题才与 tavily 并行进链，普通题不启用", () => {
+  // 热梗题（含「理论」标记词）：Tavily + Firecrawl 并行进链
+  const meme = resolveSearchChain({ query: "喝大水 练薄肌 睡大觉 是什么梗", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(meme.slice(0, 2), ["tavily", "firecrawl"]);
+  assert.ok(meme.includes("so"));
 
-  const onlyFc = resolveSearchChain({ query: "喝大水", firecrawlKey: "fc-xxx" });
+  // 起源题（含「最早提出者」标记词）：同样并行
+  const origin = resolveSearchChain({ query: "喝大水 练薄肌 睡大觉 最早提出者", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(origin.slice(0, 2), ["tavily", "firecrawl"]);
+
+  // 普通题：Firecrawl 不进链，只 Tavily 独占，省额度
+  const general = resolveSearchChain({ query: "python asyncio 教程", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(general.slice(0, 1), ["tavily"]);
+  assert.ok(!general.includes("firecrawl"));
+
+  // 只配 Firecrawl 没配 Tavily 的热梗题：Firecrawl 单独进链
+  const onlyFc = resolveSearchChain({ query: "喝大水 练薄肌 什么梗", firecrawlKey: "fc-xxx" });
   assert.deepEqual(onlyFc.slice(0, 1), ["firecrawl"]);
 
-  // 显式指定 firecrawl：只查它，不偷偷换
+  // 只配 Firecrawl 没配 Tavily 的普通题：Firecrawl 不进链，直接走 HTML 引擎
+  const onlyFcGeneral = resolveSearchChain({ query: "python 教程", firecrawlKey: "fc-xxx" });
+  assert.deepEqual(onlyFcGeneral.slice(0, 1), ["so"]);
+
+  // 显式指定 firecrawl：无论题型都只查它，不偷偷换
   const explicit = resolveSearchChain({ provider: "firecrawl", query: "x", firecrawlKey: "fc-xxx" });
   assert.deepEqual(explicit, ["firecrawl"]);
 });

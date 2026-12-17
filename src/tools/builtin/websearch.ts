@@ -1023,11 +1023,17 @@ export function resolveSearchChain(input: {
   // 需要时仍可显式 provider=duckduckgo 指定。
   const en: SearchProvider[] = ["bing", "so"];
   const chain = hasCjk(input.query) ? zh : en;
-  // API 型后端（Tavily / Firecrawl）优先，且两者可同时进链（并行合并），
-  // 后面再接 HTML 引擎兜底。注意：auto 时若只配了 Firecrawl 也进链。
+  // API 型后端（Tavily / Firecrawl）优先，后面再接 HTML 引擎兜底。
   const apiBackends: SearchProvider[] = [];
+  // Tavily 无条件优先：召回面最广，普通题靠它单后端独占，省其它后端额度。
   if (input.apiKey) apiBackends.push("tavily");
-  if (input.firecrawlKey) apiBackends.push("firecrawl");
+  // Firecrawl 只对「热梗/起源」类题启用（classifyQuery 命中 meme/origin）：
+  // 这类题的首倡者容易被带火者覆盖，Tavily 单后端召回不足，需要 Firecrawl
+  // 补第二路召回；普通题 Firecrawl 不进链，省掉每次 ~2 credits 的额度消耗。
+  if (input.firecrawlKey) {
+    const scene = classifyQuery(input.query);
+    if (scene === "meme" || scene === "origin") apiBackends.push("firecrawl");
+  }
   return [...apiBackends, ...chain];
 }
 
