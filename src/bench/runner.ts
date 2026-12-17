@@ -381,13 +381,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     if (tool.name === "web_search") {
       // 搜索次数软上限：无解题会让模型死磕十几二十次，长时间高频请求会触发平台
       // 临时代理的证书 bug 整题作废。上限内足够正常题拿到答案，无解题则被迫收尾。
-      // 默认收紧到 2 次：起源题的拆词补搜（originMap）、多角度改写都在**单次 web_search
-      // 内部**由工具完成，不额外占次数；模型层面两次搜索足够「主查 + 补一角度」，
-      // 再多就是在同一批结果里打转、纯烧 token（token 是第二排名指标）。
+      // 注意：不要收紧到 2——「查某人学历/精确计数」这类题必须「搜主体 → 再搜主体+字段」多步，
+      // 上限 2 会让模型在拿到主体后、还没来得及查字段就被掐断（实测第 5 题因此答成
+      // 「邵艾伦 + 未查到学历」，整题判错）。起源题的拆词补搜在单次 web_search 内部完成、
+      // 不占次数，所以 6 次足够覆盖「主查 + 补角度 + 查字段」，又不至于死磕到触发证书 bug。
       // 注意不能用 intOr（0 要能表示「不限」之外的语义，这里 0 当非法回退默认）。
       const raw = env.LINGMING_BENCH_MAX_SEARCHES;
       const maxSearches =
-        raw === undefined || raw.trim() === "" ? 2 : Math.max(0, Math.floor(Number(raw)) || 0);
+        raw === undefined || raw.trim() === "" ? 6 : Math.max(0, Math.floor(Number(raw)) || 0);
       if (maxSearches > 0) tools.push(capToolCalls(tool, maxSearches));
       else tools.push(tool);
       continue;

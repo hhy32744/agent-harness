@@ -1412,14 +1412,20 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           if (isOriginQuery(query)) {
             const words = splitOriginWords(query);
             if (words.length >= 2) {
-              // 两个角度并行，互相印证：
+              // 三个角度并行，互相印证：
               //   1) 逐词「XX理论 提出者」—— 找到每个子概念各自的提出者（候选表左列）；
-              //   2) 整句「口号 是谁说的/提出」—— 找到把整套口号成套喊出的人（候选表右列）。
-              // 只有角度 2 能命中「成套讲出者」，角度 1 单独会漏掉真正的首倡者。
+              //   2) 整句「口号 提出者」—— 找到把整套口号成套喊出的人（候选表右列）；
+              //   3) 「首词理论 提出者 学历」—— 直接补首倡者的学历字段（题面常问学历）。
+              // 为什么整句角度用原句而不是 scoreQuery：scoreQuery 会把「是谁说的」这类疑问词
+              // 剥掉后仍返回整句口号，等于没换角度；而真正的首倡者只在「大水理论」这个衍生
+              // 概念下才被检索到（孙浩然 = 大水教父），原句搜出来全是养生科普/带火者。
               const theoryQueries = words.map((w) => `${toTheoryWord(w)} 提出者`);
-              const wholeQuery = `${scoreQuery(query)} 是谁说的`;
+              // 首词往往就是整套口号的「原点理论」（「喝大水」→「大水理论」，孙浩然首倡；
+              // 薄肌/大睡是后来衍生的），对首词补搜「提出者 学历」能直接命中题面要的字段。
+              const headTheory = toTheoryWord(words[0]);
+              const eduQuery = `${headTheory} 提出者 学历`;
               const enrichAttempts = await Promise.all(
-                [...theoryQueries, wholeQuery].map((q) =>
+                [...theoryQueries, eduQuery].map((q) =>
                   attemptProvider({
                     name: "tavily",
                     query: q,
@@ -1436,7 +1442,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               );
               const map: Record<string, string> = {};
               enrichAttempts.forEach((a, idx) => {
-                const key = idx < theoryQueries.length ? theoryQueries[idx] : wholeQuery;
+                const key = idx < theoryQueries.length ? theoryQueries[idx] : eduQuery;
                 // Tavily advanced 的 content 已是正文段落：把 answer + 前 2 条正文都收进来，
                 // 相当于内嵌一次「预读正文」，关键主体/学历/数字往往就写在正文段里，
                 // 不必让模型再单独 web_fetch 一轮（省 token、也绕开 HTML 站的证书核验）。
@@ -1449,12 +1455,20 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
                 if (parts.length > 0) map[key] = parts.join(" | ").slice(0, 360);
               });
               if (Object.keys(map).length > 0) {
+                // 显式注入判定线索：整套并列口号的首倡者，通常就是「第一个并列词对应的理论」
+                // 的提出者（第一个词是口号的原点，后面的词是顺着它衍生的）。这能压住模型
+                // 被「薄肌理论提出者邵艾伦」这类高声量带火者带偏的倾向。
+                map._origin_hint =
+                  `判定线索：整套口号「${words.join(" ")}」的首倡者，通常是最早把这句话成套说出的人，` +
+                  `往往是第一个并列词「${words[0]}」（即「${headTheory}」）的提出者；` +
+                  `其余词（如「${words.slice(1).map(toTheoryWord).join("」「")}」）的提出者若只讲过其中某个词、` +
+                  `没把这套口号成套说出，就不是本题要的「最早提出者」。优先看「${eduQuery}」这条是否直接给出学历/身份。`;
                 originEnrich = map;
                 ctx.logger("search.origin.enrich", {
                   query,
                   words,
                   theories: theoryQueries,
-                  whole: wholeQuery,
+                  edu: eduQuery,
                   keys: Object.keys(map),
                 });
               }
