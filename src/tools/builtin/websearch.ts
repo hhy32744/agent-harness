@@ -602,6 +602,38 @@ export function isOriginQuery(query: string): boolean {
 }
 
 /**
+ * 「热梗/流行语」类 query：问一个网络流行说法、热梗、段子的含义或来源。
+ *
+ * 这类题（如「喝大水 练薄肌 睡大觉」）的最大坑是：搜索引擎按热度排序，把「带火者/
+ * 冠名者」顶到最前，真正的首倡者被埋进权威媒体的深度报道。识别出来后在拆词增强里
+ * 做更激进的触发——即使题面没有「最早提出者」这类标记词，只要是多词并列口号，也拆词。
+ *
+ * 借鉴 hanhan2155/crawler-agent（第 2 名）的 cn_meme 场景路由思路，但适配 Tavily 单后端：
+ * 不做多引擎切换，而是复用已有的 originMap 拆词增强，把「热梗 → 首倡者」这个方向补上。
+ */
+const MEME_MARKERS =
+  /(热梗|玩梗|什么梗|网络流行|网络热词|流行语|网络用语|梗|段子|口头禅|爆火|刷屏|走红|出圈|网络观点|网络说法|三件套|教父|理论|梗图)/;
+
+export function isMemeQuery(query: string): boolean {
+  return MEME_MARKERS.test(query);
+}
+
+/**
+ * 按题型粗分类：识别 query 属于哪种检索场景。
+ *
+ * 返回一个字符串标签，供拆词增强、引擎选择等策略按需分支。
+ * 纯规则、零 LLM 开销。当前只区分「热梗/流行语」和「其它」，
+ * 因为这是 websearch-bench 里最容易被带偏的一类（首倡者 vs 带火者）。
+ */
+export type QueryScene = "meme" | "origin" | "general";
+
+export function classifyQuery(query: string): QueryScene {
+  if (isOriginQuery(query)) return "origin";
+  if (isMemeQuery(query)) return "meme";
+  return "general";
+}
+
+/**
  * 把一条「多词并列」的起源类 query 拆成一个个独立的口号词。
  *
  * 「喝大水 练薄肌 睡大觉」「喝大水、练薄肌、睡大觉」「喝大水/练薄肌/睡大觉」都能拆；
@@ -1450,7 +1482,10 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           // 原因：题面原词（「喝大水 练薄肌 睡大觉」）搜索引擎只召回养生科普/带火者，
           // 真正的首倡者只在「大水理论」这个衍生概念下才可被检索到；必须拆词分别搜，
           // 合在一起搜仍会被声量最大的那个覆盖（实测第 5 题因此漏掉孙浩然）。
-          if (isOriginQuery(query)) {
+          // 触发条件放宽：除了「最早提出者」这类起源题，热梗/流行语题（如「喝大水 练薄肌
+          // 睡大觉」的含义/来源）即使没有起源标记词，只要是多词并列口号，同样会被带火者
+          // 覆盖，也触发拆词增强。
+          if (isOriginQuery(query) || isMemeQuery(query)) {
             const words = splitOriginWords(query);
             if (words.length >= 2) {
               // 三个角度并行，互相印证：

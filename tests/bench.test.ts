@@ -25,6 +25,8 @@ import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, isHostDenied } from 
 import { confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import { FinalizeLLM } from "../src/bench/finalize";
+import { cosine, tokenize } from "../src/bench/memory";
+import { classifyQuery, isMemeQuery, isOriginQuery, splitOriginWords } from "../src/tools/builtin/websearch";
 import type { AssistantMessage, Message } from "../src/types";
 
 // ---------------------------------------------------------------- 纯函数层
@@ -779,4 +781,67 @@ test("FinalizeLLM：最后两轮摘掉工具并要求直接作答", async () => 
 test("FinalizeLLM：轮次极小时不会一上来就没收工具", async () => {
   const llm = new FinalizeLLM({ name: "x", chat: async () => OK }, 2);
   assert.equal(llm.finalizeAt, 2);
+});
+
+// ---------------------------------------------------------------- 任务记忆
+
+test("memory：中文 bigram 分词，停用词被过滤", () => {
+  const toks = tokenize("喝大水 练薄肌 睡大觉 最早提出者 学历");
+  // 「喝大水」→ 喝大、大水；「练薄肌」→ 练薄、薄肌；「睡大觉」→ 睡大、大觉
+  assert.ok(toks.includes("大水"));
+  assert.ok(toks.includes("薄肌"));
+  assert.ok(toks.includes("大觉"));
+  // 「最早提出者」不在停用词表，但其 bigram 不应干扰主体词
+  assert.ok(toks.length >= 6);
+});
+
+test("memory：英文单词 + 中文混排分词", () => {
+  const toks = tokenize("DeepSeek V3.2 发布 最新版本");
+  assert.ok(toks.includes("deepseek"));
+  assert.ok(toks.includes("v3.2"));
+});
+
+test("memory：cosine 相似度，相同文本为 1，无关文本接近 0", () => {
+  const a = tokenize("喝大水 练薄肌 睡大觉 最早提出者");
+  assert.ok(cosine(a, a) > 0.99);
+  const unrelated = tokenize("minimax 上市开支 美元 2026");
+  assert.ok(cosine(a, unrelated) < 0.12);
+});
+
+test("memory：相似口号题能命中（首倡者题 vs 热梗题）", () => {
+  const q1 = tokenize("喝大水 练薄肌 睡大觉 最早提出者的学历");
+  const q2 = tokenize("喝大水 练薄肌 睡大觉 是谁说的 学历");
+  assert.ok(cosine(q1, q2) >= 0.12);
+});
+
+// ---------------------------------------------------------------- 题型路由
+
+test("classifyQuery：起源标记词 → origin", () => {
+  assert.equal(classifyQuery("喝大水 练薄肌 睡大觉 最早提出者"), "origin");
+  assert.equal(classifyQuery("大水理论 是谁提出的"), "origin");
+});
+
+test("classifyQuery：热梗/流行语 → meme", () => {
+  assert.equal(classifyQuery("喝大水 练薄肌 睡大觉 是什么梗"), "meme");
+  assert.equal(classifyQuery("网络流行语 三件套 含义"), "meme");
+});
+
+test("classifyQuery：普通查询 → general", () => {
+  assert.equal(classifyQuery("minimax 2026 上市开支"), "general");
+  assert.equal(classifyQuery("知乎 赵泠 回答数"), "general");
+});
+
+test("isMemeQuery：识别热梗类，不误伤普通题", () => {
+  assert.ok(isMemeQuery("喝大水 练薄肌 睡大觉 是什么梗"));
+  assert.ok(!isMemeQuery("minimax 中期业绩 上市开支"));
+  assert.ok(!isMemeQuery("RFC 编号 骰子"));
+});
+
+test("splitOriginWords：多词并列口号拆词", () => {
+  const words = splitOriginWords("喝大水 练薄肌 睡大觉 最早提出者 学历");
+  assert.ok(words.includes("喝大水"));
+  assert.ok(words.includes("练薄肌"));
+  assert.ok(words.includes("睡大觉"));
+  // 起源标记词「最早提出者」应被过滤
+  assert.ok(!words.some((w) => w.includes("提出者")));
 });

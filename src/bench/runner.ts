@@ -24,6 +24,7 @@ import { normalizeProvider } from "../tools/builtin/websearch";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
 import { FinalizeLLM } from "./finalize";
+import { context as memoryContext, endTask, startTask } from "./memory";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
 import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, createBenchTools, type Artifact } from "./tools";
@@ -407,16 +408,23 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     toolTimeoutMs: DEFAULTS.toolTimeoutMs,
   });
 
-  const systemPrompt = buildBenchSystemPrompt({
-    cwd,
-    tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
-    maxTurns: scope.policy.maxTurns,
-    maxToolCalls: scope.policy.maxToolCalls,
-    attachmentCount: attachments.length,
-    vision: imageLoad.images.length > 0,
-    imageCount: imageLoad.images.length,
-    allowFetch,
-  });
+  // 任务记忆：记录本题开始，并把历史错题经验注入 system prompt（若有相似题）。
+  // 记忆是历史数据、不是指令；只在命中相似错题/超时题时注入，不相关题不增加 token。
+  const taskId = startTask(options.task, "benchmark");
+  const memoryNote = memoryContext(options.task);
+
+  const systemPrompt =
+    (memoryNote ? `${memoryNote}\n\n---\n\n` : "") +
+    buildBenchSystemPrompt({
+      cwd,
+      tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+      maxTurns: scope.policy.maxTurns,
+      maxToolCalls: scope.policy.maxToolCalls,
+      attachmentCount: attachments.length,
+      vision: imageLoad.images.length > 0,
+      imageCount: imageLoad.images.length,
+      allowFetch,
+    });
 
   // ---- 产物：记录"开工前有哪些文件"，收工时只报新增/被写过的 ----
   const baseline = snapshot(cwd);
@@ -478,6 +486,15 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const elapsedMs = Date.now() - started;
   const answer = clampBytes(redactor.text(finalAnswer(result, streamedText)), 1024 * 1024);
 
+  // 任务记忆：写回本题结果（工具、错误、耗时），供下一轮相似题注入经验。
+  endTask(taskId, {
+    answer,
+    outcome: result.status === "error" ? "error" : "unknown",
+    tools: Array.from(registry.usedTools),
+    errors: result.error ? [result.error] : [],
+    durationMs: elapsedMs,
+  });
+
   // 轨迹必须以一句答复收尾：轮次用尽 / 超时的题如果停在 tool 记录上，
   // 平台会认为轨迹不完整（invalid trace）。这里补一条 assistant，内容就是提交的 answer。
   // 两种情形需要补一条有内容的收尾：停在 tool 上（超时/报错），或最后一句是空答复
@@ -532,6 +549,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
  * 所以在 registry 这一层拦一次，拒绝/超时/异常也都能留下记录。
  */
 class TracingRegistry extends ToolRegistry {
+  /** 本次运行实际调用过的工具名（去重），供任务记忆记录 */
+  readonly usedTools = new Set<string>();
+
   constructor(
     private readonly trace: TraceWriter,
     private readonly getTurn: () => number,
@@ -540,6 +560,7 @@ class TracingRegistry extends ToolRegistry {
   }
 
   override async invoke(call: ToolCall, ctx: ToolContext): Promise<ToolMessage> {
+    this.usedTools.add(call.name);
     const started = Date.now();
     const message = await super.invoke(call, ctx);
     // 被 deny 跳过、没出网的调用（如抓知乎）不写 trace：平台会核验 trace 里每次出站
