@@ -5,12 +5,19 @@
  * CLI、示例、测试都从这里取，避免三处各写一份白名单。
  */
 import type { ToolDefinition } from "./types";
-import { extractImagesTool, extractLinksTool, fetchUrlTool, saveMarkdownTool } from "./builtin/web";
+import { extractImagesTool, extractLinksTool, fetchUrlTool, readImageTool, saveMarkdownTool } from "./builtin/web";
 import { createWebSearchTool } from "./builtin/websearch";
 import type { SearchProvider } from "./builtin/websearch";
 
-/** 爬虫默认工具集：先搜、再抓、抽链接、提图片、落盘 */
-export const DEFAULT_TOOL_NAMES = ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"] as const;
+/** 爬虫默认工具集：先搜、再抓、抽链接、提图片、读图、落盘 */
+export const DEFAULT_TOOL_NAMES = [
+  "web_search",
+  "web_fetch",
+  "extract_links",
+  "extract_images",
+  "read_image",
+  "save_markdown",
+] as const;
 
 export interface ToolsetOptions {
   /** 覆盖搜索端点（默认取 LINGMING_SEARCH_ENDPOINT） */
@@ -21,6 +28,8 @@ export interface ToolsetOptions {
   searchApiKey?: string;
   /** Firecrawl API key（`fc-` 前缀）；显式传入时优先于环境变量 LINGMING_FIRECRAWL_KEY */
   searchFirecrawlKey?: string;
+  /** 百度 Cookie；显式传入时优先于环境变量 LINGMING_BAIDU_COOKIE */
+  searchBaiduCookie?: string;
   /** 便于测试注入 fetch */
   fetchImpl?: typeof fetch;
 }
@@ -36,6 +45,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
             provider: options.searchProvider,
             apiKey: options.searchApiKey,
             firecrawlKey: options.searchFirecrawlKey,
+            baiduCookie: options.searchBaiduCookie,
             fetchImpl: options.fetchImpl,
           }),
         );
@@ -48,6 +58,9 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
         break;
       case "extract_images":
         tools.push(extractImagesTool);
+        break;
+      case "read_image":
+        tools.push(readImageTool);
         break;
       case "save_markdown":
         tools.push(saveMarkdownTool);

@@ -126,7 +126,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 - `web_fetch` 默认只回填正文（`htmlToText` 去脚本/样式/导航），默认 12000 字符、上限 40000，返回 `text` 而不是 `html`；
 - 需要原始 HTML（交给 `extract_links` / `extract_images`）时传 `raw: true`；
 - 一页 20 万字节的 HTML ≈ 5 万 token，而同样的正文只有 3~5k token；更关键的是**每次请求都会重发整段上下文**，轮次越多成本越接近平方级；
-- 因此默认轮次收到 8 轮、工具调用 14 次，并且提示词要求"能直接答就直接答、同一页不抓第二次"。
+- 因此默认轮次收到 10 轮、工具调用 20 次，并且提示词要求"能直接答就直接答、同一页不抓第二次"。
 
 ## 搜索：并行多引擎
 
@@ -169,9 +169,21 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 平台模型（`deepseek-v4.1-flash`）实测支持 `image_url`，一张索引卡连同问题约 336 prompt tokens。
 
+### read_image 的视觉专用模型（可选）
+
+网页里的图（折线图、榜单长图）走 `read_image` 工具读，它默认复用主模型做带图 OCR。
+但主模型（`deepseek-v4.1-flash` 这类推理模型）读图时 reasoning 超长，会把 `content` 挤成空、
+读图结果不稳定。可配置 `LINGMING_VISION_MODEL=<视觉模型名>`（如 `qwen3-vl-plus`）：
+用同一个 baseUrl/apiKey/fetchImpl 只换 model 名构造一个视觉专用客户端，`read_image` 优先用它读图。
+
+- 仍走平台代理，不绕过平台的「只允许平台模型地址」审计；
+- **评测平台只下发单一 deepseek 模型时不要配**——配了也会因模型名被网关拒绝；
+  未配置时自动回退主模型，行为与原来一致，零风险；
+- 仅对「网页里的图」生效；题目附件图仍走上面 `VisionLLM` 通道，不受此变量影响。
+
 ## 轮次与收尾
 
-- 默认 10 轮、32 次工具调用，可用 `LINGMING_BENCH_MAX_TURNS` / `LINGMING_BENCH_MAX_TOOL_CALLS` 调；
+- 默认 10 轮、20 次工具调用，可用 `LINGMING_BENCH_MAX_TURNS` / `LINGMING_BENCH_MAX_TOOL_CALLS` 调；
 - **最后 2 轮会摘掉工具**（请求里 `tools: []`），并追加一句"预算即将用尽，立即作答"。
   看图题最容易犯的毛病就是"再核实一下"，一路抓到第 10 轮、最后一句答复都没有 ——
   实测两题都是这么丢分的，硬约束比提示词可靠；
@@ -238,7 +250,7 @@ cat answer.txt && head -3 trace.jsonl
 | `output_error`：轨迹某行格式错误 | 写到一半被截断，或出现了空行 | 不要自己拼 JSONL，用 `src/bench/trace.ts`；它按整行写并在超限时停写 |
 | `output_error`：文件缺失 / 简介为空 | 产物没真的落盘，或只写了绝对路径 | 用 `write_file` 写进工作目录；简介由收集器自动生成，不要手写空串 |
 | 每题都是 `error`，answer 是 `fetch failed` | `--baseurl` 不可达或凭据过期 | `curl <baseurl>/models -H "authorization: Bearer <key>"` 先验 |
-| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `LINGMING_BENCH_MAX_TURNS`（默认 8）；提示词已要求「接近上限立刻收敛」 |
+| 模型一直调工具不收敛 | 题目开放、轮次给太多 | 降 `LINGMING_BENCH_MAX_TURNS`（默认 10）；提示词已要求「接近上限立刻收敛」 |
 
 ## 环境变量（可选）
 
@@ -246,7 +258,7 @@ cat answer.txt && head -3 trace.jsonl
 | --- | --- | --- |
 | `LINGMING_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
 | `LINGMING_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
-| `LINGMING_BENCH_MAX_TURNS` | 8 | agent 最大轮次（最后 2 轮收工具） |
-| `LINGMING_BENCH_MAX_TOOL_CALLS` | 14 | 单题工具调用上限 |
+| `LINGMING_BENCH_MAX_TURNS` | 10 | agent 最大轮次（最后 2 轮收工具） |
+| `LINGMING_BENCH_MAX_TOOL_CALLS` | 20 | 单题工具调用上限 |
 | `LINGMING_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
 | `LINGMING_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |

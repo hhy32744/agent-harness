@@ -1,23 +1,27 @@
 /**
  * 轮次预算的"最后通牒"。
  *
- * 实测踩过的坑：带索引卡的题，模型第一轮就从图里认出了目标（OSIRIS-REx、27th CGPM），
- * 却为了"再核实一下"一路抓页面抓到第 10 轮，最后连一句答复都没留下 ——
- * 平台判的是答案，过程再勤奋也是 0 分。
+ * 实测踩过的坑：
+ *   1) 带索引卡的题，模型第一轮就从图里认出了目标，却为了"再核实一下"一路抓页面抓到第 10 轮，
+ *      最后连一句答复都没留下 —— 平台判的是答案，过程再勤奋也是 0 分。
+ *   2) 收尾时直接把 tools 清空会触发网关的解析缺陷：DeepSeek 系模型仍按 DSML 语法输出工具调用
+ *      （<｜DSML｜ calls> ...），但没有 tools schema 时网关不会把它转成 tool_calls，整段标记
+ *      原样落进 content 当成最终答案提交。
  *
- * 内核的 agent-loop 只在预算彻底耗尽后才给一次"不带工具作答"的机会，
- * 而那时上下文已经被十几页 HTML 塞满，模型经常直接返回空串。
- * 所以这里在还剩 ahead 轮时就把工具摘掉，并明确要求它现在作答：
- * 手里已经有线索的题能落地，没线索的题也至少留下一句可评分的答复。
+ * 因此收尾阶段保留 tools schema（保证网关能正常解析任何工具调用），当模型仍然试图调工具时，
+ * 不真的执行，而是把伪造的「工具已停用」结果回灌给它并再问一次，直到它给出纯文本答案。
  */
 import type { ChatRequest, LLMClient } from "../llm/types";
-import type { Message } from "../types";
+import type { AssistantMessage, Message, ToolCall } from "../types";
+import { newToolCallId } from "../types";
 
 export interface FinalizeOptions {
   /** 预留几轮给"收尾作答"，默认 2：最后一轮用来重试空答复 */
   reserve?: number;
   /** 触发收尾时追加的指令 */
   instruction?: string;
+  /** 模型仍想调工具时最多再追问几次，默认 2 */
+  maxRetries?: number;
 }
 
 const DEFAULT_INSTRUCTION =
@@ -25,6 +29,34 @@ const DEFAULT_INSTRUCTION =
   "直接用你已经掌握的信息回答最初的问题：先给结论，再给必要的依据与不确定之处。" +
   "如果某个确切数字没查到，就给出最接近、最相关的数字并说明它的口径（例如把研发开支当作与'开支'最接近的项），" +
   "绝不允许返回空答复或只写'无法确定'。";
+
+const RETRY_NOTE =
+  "工具已停用，你刚才的工具调用不会被执行。不要再输出任何工具调用语法，" +
+  "现在直接用纯文本给出最终答案：第一句就是结论。";
+
+/** 网关漏出来的 DSML 工具调用语法（<｜DSML｜ calls>...<｜DSML｜ invoke name="x">...） */
+function parseDsml(content: string): { text: string; toolCalls: ToolCall[] } {
+  if (!content.includes("DSML")) return { text: content, toolCalls: [] };
+  const calls: ToolCall[] = [];
+  const invRe = /<｜DSML｜\s*invoke\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/｜DSML｜\s*invoke>/g;
+  let m: RegExpExecArray | null;
+  while ((m = invRe.exec(content)) !== null) {
+    const args: Record<string, unknown> = {};
+    const pRe = /<｜DSML｜\s*parameter\s+name="([^"]+)"[^>]*>([\s\S]*?)<\/｜DSML｜\s*parameter>/g;
+    let p: RegExpExecArray | null;
+    while ((p = pRe.exec(m[2]!)) !== null) {
+      const raw = p[2]!.trim();
+      const n = Number(raw);
+      args[p[1]!] = raw === "true" ? true : raw === "false" ? false : raw !== "" && !Number.isNaN(n) ? n : raw;
+    }
+    calls.push({ id: newToolCallId(), name: m[1]!, args });
+  }
+  const text = content
+    .replace(/<｜DSML｜\s*calls>[\s\S]*?(?:<\/｜DSML｜\s*calls>|$)/g, "")
+    .replace(/<｜DSML｜[^>]*>[\s\S]*?(?:<\/｜DSML｜[^>]*>|$)/g, "")
+    .trim();
+  return { text, toolCalls: calls };
+}
 
 export class FinalizeLLM implements LLMClient {
   readonly name: string;
@@ -45,15 +77,65 @@ export class FinalizeLLM implements LLMClient {
     return this.maxTurns - reserve + 1;
   }
 
-  async chat(req: ChatRequest) {
+  async chat(req: ChatRequest): Promise<AssistantMessage> {
     this.calls += 1;
     if (this.calls < this.finalizeAt) return this.inner.chat(req);
 
-    // 摘掉工具不是"提示"，是硬约束：模型没有工具可调，就只能作答
-    const messages: Message[] = [
-      ...req.messages,
-      { role: "system", content: this.opts.instruction ?? DEFAULT_INSTRUCTION },
-    ];
-    return this.inner.chat({ ...req, messages, tools: [] });
+    const instruction = this.opts.instruction ?? DEFAULT_INSTRUCTION;
+    const base: Message[] = [...req.messages, { role: "system", content: instruction }];
+    const maxRetries = this.opts.maxRetries ?? 2;
+
+    let reply = normalize(await this.inner.chat({ ...req, messages: base }));
+    for (let round = 0; round < maxRetries; round += 1) {
+      if (reply.toolCalls.length === 0 && reply.content.trim() !== "") break;
+      let retryMessages: Message[];
+      if (reply.toolCalls.length > 0) {
+        // 不真的执行工具：伪造一条「工具已停用」的工具结果，让模型回到纯文本作答
+        const toolMsgs: Message[] = reply.toolCalls.map((c) => ({
+          role: "tool" as const,
+          toolCallId: c.id,
+          name: c.name,
+          content: "[收尾阶段] 工具已停用，不能再调用。请直接用已有信息给出最终答案。",
+          isError: true,
+        }));
+        retryMessages = [
+          ...base,
+          { role: "assistant", content: reply.content, toolCalls: reply.toolCalls },
+          ...toolMsgs,
+          { role: "system", content: RETRY_NOTE },
+        ];
+      } else {
+        // 上一轮只写了 reasoning、没有正文：不能把思考当答案，明确再要一次纯文本结论
+        retryMessages = [
+          ...base,
+          { role: "assistant", content: reply.content || "（上一轮没有输出正文）", toolCalls: [] },
+          {
+            role: "system",
+            content:
+              "你上一轮只输出了思考过程，没有给出最终答案正文。现在停止思考，直接用中文写出最终答案：第一句就是结论，不要复述过程。",
+          },
+        ];
+      }
+      reply = normalize(await this.inner.chat({ ...req, messages: retryMessages }));
+    }
+
+    if (reply.toolCalls.length > 0) {
+      // 仍然只输出工具调用：丢弃 toolCalls，保留已经拿到的文本（哪怕只是「我再查一下」）交差
+      return { ...reply, toolCalls: [], content: reply.content || "（未能在限定轮次内得出结论）" };
+    }
+    if (reply.content.trim() === "") {
+      return { ...reply, content: "（未能在限定轮次内得出结论）" };
+    }
+    return reply;
   }
+}
+
+function normalize(reply: AssistantMessage): AssistantMessage {
+  const parsed = parseDsml(reply.content);
+  if (parsed.toolCalls.length === 0 && parsed.text === reply.content) return reply;
+  return {
+    ...reply,
+    content: parsed.text,
+    toolCalls: reply.toolCalls.length > 0 ? reply.toolCalls : parsed.toolCalls,
+  };
 }

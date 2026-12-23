@@ -1,6 +1,6 @@
 export { ToolRegistry } from "./registry";
 export type { JsonSchema, ToolContext, ToolDefinition, ToolResult, ToolSpec } from "./types";
-export { webTools, fetchUrlTool, extractLinksTool, saveMarkdownTool } from "./builtin/web";
+export { webTools, fetchUrlTool, extractLinksTool, extractImagesTool, readImageTool, saveMarkdownTool } from "./builtin/web";
 export {
   webSearchTool,
   createWebSearchTool,

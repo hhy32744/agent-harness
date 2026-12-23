@@ -51,23 +51,52 @@ export function capFetchPerHost(
     async run(input, ctx) {
       const raw = typeof input.url === "string" ? input.url : "";
       let host = "";
+      let protocol = "";
       try {
-        host = new URL(raw).hostname.toLowerCase();
+        const u = new URL(raw);
+        host = u.hostname.toLowerCase();
+        protocol = u.protocol;
       } catch {
         // URL 不合法时交给原工具去报错
       }
-      if (host && isHostDenied(host, deny)) {
+      // 搜索引擎结果页直接抓只会得到验证码/空壳/导航文字，白耗 15~30 秒预算；
+      // 模型应改用内置 web_search。即使带 render:true 也拦（不需要渲染搜索结果页）。
+      if (host && isHostDenied(host, SEARCH_ENGINE_HOSTS)) {
         return {
           content: JSON.stringify({
             url: raw,
             skipped: true,
-            hint: `${host} 属于不抓取的站点（对爬虫只返回验证页）。请改用搜索结果摘要或其它来源作答。`,
+            hint: `${host} 是搜索引擎结果页，不要用 web_fetch 抓取；请直接调用 web_search 搜索，或基于已有结果作答。`,
+          }),
+          suppressTrace: true,
+        };
+      }
+      // 先查黑名单，再做 http→https 升级：否则模型的 http URL 会绕过黑名单直接出网，
+      // 触发平台「无法验证 HTTPS 连接」整题作废。
+      if (host && isHostDenied(host, deny)) {
+        if (input.render === true) {
+          // 显式 render:true 走外部渲染服务（只连 api.firecrawl.dev），不直接访问目标站
+          return tool.run(input, ctx);
+        }
+        return {
+          content: JSON.stringify({
+            url: raw,
+            skipped: true,
+            hint: `${host} 属于不抓取的站点（对平台代理会间歇性返回验证页/证书失败）。请改用搜索结果摘要；若确需打开该站页面，加 render:true 走外部渲染服务。`,
           }),
           // 关键：不写进评测 trace。平台会核验 trace 里的每次出站请求，看到 zhihu 这类
           // 自己核验不了的域名就把整题判「无法验证 HTTPS 连接」。这里根本没出网，
           // 记进 trace 只会白白触发核验失败（这是知乎题反复作废的真正根因）。
           suppressTrace: true,
         };
+      }
+      // http 明文 URL 经平台 MITM 代理无法建立 TLS 隧道，会触发「无法验证 HTTPS 连接」
+      // 整题作废（长安大学 webplus 老系统实测踩坑）。但很多站点 http/https 同源，
+      // 直接拒绝会丢掉答案来源（webplus 的 https 版可访问，答案就在上面）。
+      // 所以这里不改判跳过，而是把 http 自动升级成 https 再交给原工具；回环地址豁免。
+      if (protocol === "http:" && host && !["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)) {
+        const upgraded = "https://" + raw.slice("http://".length);
+        return tool.run({ ...input, url: upgraded }, ctx);
       }
       if (host) {
         const used = counts.get(host) ?? 0;
@@ -126,6 +155,16 @@ export function capToolCalls(tool: ToolDefinition, maxCalls: number): ToolDefini
  *      抓 1 次就触发，跟次数无关。
  * 需要时用 LINGMING_BENCH_FETCH_DENY 覆盖（逗号分隔，匹配后缀）。
  */
+/** 搜索引擎结果页：抓取只会拿到空壳/验证码，统一拦截，要求改用内置 web_search。 */
+export const SEARCH_ENGINE_HOSTS = [
+  "bing.com",
+  "baidu.com",
+  "sogou.com",
+  "duckduckgo.com",
+  "google.com",
+  "so.com",
+] as const;
+
 export const DEFAULT_FETCH_DENY = [
   "zhihu.com",
   "weibo.com",
@@ -137,6 +176,25 @@ export const DEFAULT_FETCH_DENY = [
   // Wayback 快照对「精确到某天的实时计数」没有稳定答案，且经平台代理抓取
   // 同样会触发「无法验证 HTTPS 连接」整题作废（知乎题反复作废的另一个诱因）。
   "web.archive.org",
+  // 以下站点对爬虫一律返回验证页/登录墙，且经平台 MITM 代理抓取时出口 IP
+  // 握手失败会触发「无法验证 HTTPS 连接」整题作废。它们的正文基本拿不到，
+  // 直接拦在出网前（一个字节都不发），把时间与判分留给能正常抓取的来源。
+  // —— 借鉴第一名 lbcjjkk 的「物理拉黑」策略：与其撞核验失败，不如根本不碰。
+  "bilibili.com",
+  "douyin.com",
+  "kuaishou.com",
+  "jianshu.com",
+  "csdn.net",
+  "juejin.cn",
+  "cnblogs.com",
+  "segmentfault.com",
+  "xueqiu.com",
+  // 360 搜索：平台临时代理对其证书链核验失败（m.so.com / www.so.com 都会触发整题作废）。
+  // 搜索工具已禁用 360 后端，这里再拦住模型把 so.com 当网页直接 web_fetch 的路径。
+  "so.com",
+  // 南邮计算机学院官网：经平台 MITM 代理直接抓取会间歇性触发「无法验证 HTTPS 连接」
+  // 整题作废；但走外部渲染服务（render:true）可以稳定拿到正文，所以拦直连、放行 render。
+  "cs.njupt.edu.cn",
 ];
 
 /** 主机是否命中禁用后缀（`zhihu.com` 同时匹配 `www.zhihu.com`） */
@@ -195,12 +253,18 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
 
   const readFileTool: ToolDefinition = {
     name: "read_file",
-    description: "读取本题工作目录内的文本文件（最多约 40 万字节），用于核对刚写入或下载的内容。",
+    description:
+      "读取本题工作目录内的文本文件（最多约 40 万字节），用于核对刚写入或下载的内容。支持 offset 从指定字节位置开始读，方便跳过文件头部的导航/菜单直接读正文。",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "相对本题工作目录的文件路径" },
         max_bytes: { type: "number", description: "最多读取多少字节，默认 400000" },
+        offset: {
+          type: "number",
+          description:
+            "从文件第几个字节开始读（默认 0 从头读）。网页下载的 HTML 文件头部常是导航/菜单，正文在后面，可先用小 max_bytes 摸清结构，再设 offset 跳过导航直接读正文。",
+        },
       },
       required: ["path"],
       additionalProperties: false,
@@ -222,13 +286,20 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
         typeof input.max_bytes === "number" && input.max_bytes > 0 ? Math.floor(input.max_bytes) : MAX_READ_BYTES,
         MAX_READ_BYTES,
       );
-      const buf = readFileSync(target).subarray(0, limit);
+      // offset 支持跳过文件头部的导航/菜单直接读正文；负数或非法值回退到 0。
+      const offset = Math.max(
+        0,
+        typeof input.offset === "number" && Number.isFinite(input.offset) ? Math.floor(input.offset) : 0,
+      );
+      const start = Math.min(offset, stat.size);
+      const buf = readFileSync(target).subarray(start, start + limit);
       if (buf.includes(0)) {
         return { content: `[error] ${rel} 看起来是二进制文件（${stat.size} 字节），无法按文本读取`, isError: true };
       }
       const text = buf.toString("utf8");
-      const truncated = stat.size > limit ? `\n...[已截断，文件共 ${stat.size} 字节]` : "";
-      return { content: text + truncated };
+      const headNote = start > 0 ? `\n...[已从第 ${start} 字节开始读取]` : "";
+      const truncated = start + limit < stat.size ? `\n...[已截断，文件共 ${stat.size} 字节，还有 ${stat.size - start - limit} 字节未读]` : "";
+      return { content: headNote + text + truncated };
     },
   };
 
@@ -302,7 +373,20 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
       if (!target) return { content: `[scope] 拒绝写入 ${rel}：路径必须落在本题工作目录内`, isError: true };
 
       const doFetch = options.fetchImpl ?? fetch;
-      const resp = await doFetch(url, { signal: ctx.signal, redirect: "follow" });
+      let resp: Response;
+      try {
+        resp = await doFetch(url, { signal: ctx.signal, redirect: "follow" });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message.slice(0, 120) : String(err);
+        return {
+          content: JSON.stringify({
+            url,
+            failed: true,
+            hint: `下载失败（网络/TLS 错误：${reason}）。该站点可能被平台代理拦截，请改用其它来源。`,
+          }),
+          isError: false,
+        };
+      }
       if (!resp.ok) {
         return { content: `[error] 下载失败 HTTP ${resp.status} ${resp.statusText}：${url.slice(0, 120)}`, isError: true };
       }

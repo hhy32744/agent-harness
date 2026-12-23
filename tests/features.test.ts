@@ -491,6 +491,8 @@ test("Tavily 凭据失效（401）后熔断：同一实例后续查询不再打 
   clearSearchCache();
   let tavilyCalls = 0;
   const tool = createWebSearchTool({
+    // 显式指定 tavily：API 后端默认关闭省额度，显式 provider 是唯一启用入口
+    provider: "tavily",
     apiKey: "dead-key",
     fetchImpl: (async (url: string) => {
       if (String(url).includes("api.tavily.com")) {

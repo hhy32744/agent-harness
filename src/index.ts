@@ -52,6 +52,8 @@ export {
   webTools,
   fetchUrlTool,
   extractLinksTool,
+  extractImagesTool,
+  readImageTool,
   saveMarkdownTool,
   webSearchTool,
   createWebSearchTool,

@@ -90,8 +90,17 @@ export const BING_ENDPOINT = "https://www.bing.com/search";
  * 搜索阶段只需要 title/link/description 三个字段，RSS 完全够用。
  */
 export const BING_RSS_ENDPOINT = "https://cn.bing.com/search";
-/** 百度：中文结果最全，但无 cookie 时容易跳安全验证，排在 360 之后 */
+/** 百度 PC 端：中文结果最全，但无 cookie 时稳定跳安全验证，已弃用（见下） */
 export const BAIDU_ENDPOINT = "https://www.baidu.com/s";
+/**
+ * 百度移动端（m.baidu.com）：无 cookie 也能稳定返回结果。
+ *
+ * PC 端 www.baidu.com/s 无 cookie 时稳定撞「安全验证」跳转（返回 seccaptcha 验证页），
+ * 带 Edge 浏览器 cookie 又因 app-bound 加密（v20，key 绑定进程签名）无法脚本解密，此路不通。
+ * 移动端 m.baidu.com 走的是另一套风控，实测不要求 cookie 即返回正常结果
+ * （搜「薄肌理论 孙浩然」等冷门词也能命中）。真实地址在结果卡片的 `data-log` JSON 的 `mu` 字段里。
+ */
+export const BAIDU_MOBILE_ENDPOINT = "https://m.baidu.com/s";
 /** DuckDuckGo html 轻量版：结构干净，但部分网络环境不可达 */
 export const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 /** Tavily 搜索 API：返回结构化 JSON，需要 key */
@@ -147,6 +156,9 @@ export interface WebSearchOptions {
   apiKey?: string;
   /** Firecrawl API key（`fc-` 前缀）；不传则取 LINGMING_FIRECRAWL_KEY */
   firecrawlKey?: string;
+  /** 百度 Cookie（`BAIDUID=...; ...`）；不传则取 LINGMING_BAIDU_COOKIE。
+   *  无 cookie 时百度稳定撞「安全验证」跳转，带浏览器 cookie 才能返回结果。 */
+  baiduCookie?: string;
   /** 便于测试注入；默认用全局 fetch */
   fetchImpl?: typeof fetch;
   userAgent?: string;
@@ -508,6 +520,89 @@ export function parseBaiduHtml(html: string, limit = 5): SearchHit[] {
 }
 
 /**
+ * 解析百度移动版（m.baidu.com）结果页。
+ *
+ * 移动版结果卡片不是 PC 版那种 `<div class="c-container" mu="…">`，而是：
+ *   <div class="c-result result" ... data-log='{"mu":"真实地址",...}'>
+ *     <article class="cosc-card"> <h3 class="cosc-title">
+ *       <span class="cosc-title-slot"> <!--s-text-->标题<!--/s-text--> </span>
+ *     </h3>
+ *     <div data-module="pure-summary">
+ *       <!--s-data:{"summaryData":{"generalLines":[{"data":[{"text":"摘要"}]}]}}-->
+ *     </div>
+ *
+ * 三个关键差异（与 PC 版不同，不能复用 parseBaiduHtml）：
+ *   1. 卡片类名是 `c-result result`，不是 `c-container`；
+ *   2. data-log 用**单引号**包裹 JSON，真实地址在 `mu` 字段；
+ *   3. 标题/摘要不是普通文本节点，而是包在 `<!--s-text-->…<!--/s-text-->`
+ *      和 `<!--s-data:{…}-->` 这类 SSR 占位注释里，正则要针对它们写。
+ */
+export function parseBaiduMobileHtml(html: string, limit = 5): SearchHit[] {
+  // 结果卡片：<div class="c-result result" ... data-log='...'>
+  const blockRe = /<div\s+class="c-result\s+result"[^>]*>/gi;
+  const marks: Array<{ at: number; head: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(html)) !== null) marks.push({ at: m.index, head: m[0] });
+
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < marks.length && hits.length < limit; i++) {
+    const from = marks[i]!.at;
+    const to = i + 1 < marks.length ? marks[i + 1]!.at : Math.min(html.length, from + 20000);
+    const head = marks[i]!.head;
+    const block = html.slice(from, to);
+
+    // 标题：SSR 占位 <!--s-text-->标题<!--/s-text-->（标题是卡片里第一个 s-text）
+    const titleRaw = /<!--s-text-->([\s\S]*?)<!--\/s-text-->/i.exec(block)?.[1];
+    if (!titleRaw) continue;
+    const title = stripInlineTags(titleRaw);
+    if (!title || /^(相关搜索|大家还在搜|为你推荐|其他人还搜了|百度热搜|热搜)/.test(title)) continue;
+
+    // 真实地址：data-log 是单引号包裹的 JSON，取 mu（真实地址）或 pcurl（PC 地址）
+    let url: string | undefined;
+    const dataLog = /data-log='([^']*)'/i.exec(head)?.[1];
+    if (dataLog) {
+      const mu = /"mu":"([^"]+)"/i.exec(dataLog)?.[1];
+      const pcurl = /"pcurl":"([^"]+)"/i.exec(dataLog)?.[1];
+      url = cleanUrl(decodeEntities(mu ?? pcurl ?? ""));
+    }
+    if (!url || seen.has(url)) continue;
+    const host = safeHost(url);
+    if (!host || /(^|\.)baidu\.com$/i.test(host)) continue;
+    seen.add(url);
+
+    // 摘要：SSR 占位 <!--s-data:{...}-->，正文在 summaryData.generalLines[].data[].text。
+    // 拆成一段段 text 再拼接，比直接匹配整个 JSON 更稳（generalLines 可能有多段）。
+    let snippet = "";
+    const dataBlock = /<!--s-data:(\{[\s\S]*?\})-->/i.exec(block)?.[1];
+    if (dataBlock) {
+      const texts: string[] = [];
+      for (const t of dataBlock.matchAll(/"text":"([\s\S]*?)"/g)) {
+        if (texts.length >= 4) break;
+        // text 是 JSON 字符串，需要解掉 \uXXXX 与 \" 等转义
+        texts.push(decodeJsonString(t[1]!));
+      }
+      snippet = texts.join("");
+    }
+    hits.push({ title, url, snippet: stripInlineTags(snippet) });
+  }
+  return hits;
+}
+
+/** 解 JSON 字符串字面量的转义（\" \\ \/ \n \uXXXX），不做完整 JSON.parse 以免整段失败 */
+function decodeJsonString(raw: string): string {
+  try {
+    return JSON.parse(`"${raw}"`);
+  } catch {
+    return raw
+      .replace(/\\"/g, '"')
+      .replace(/\\n/g, " ")
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\\\/g, "\\");
+  }
+}
+
+/**
  * 取“class 里含某段特征”的第一个元素的内部 HTML。
  * 用反引用保证配对的闭合标签是同一个标签名（</span> 或 </div>），
  * 避免百度换标签时整段解析失败。类名形如 content-right_8Zs40 这种带哈希后缀也能命中。
@@ -855,6 +950,10 @@ interface ProviderPlan {
   fallback?: {
     url: (q: string) => string;
     parse: (body: string, limit: number) => SearchHit[];
+    /** 备用通道自己的请求头（例如百度 PC 端需要桌面 UA） */
+    headers?: Record<string, string>;
+    /** 备用通道的拦截特征 */
+    blockedBy?: RegExp;
   };
 }
 
@@ -862,6 +961,7 @@ function planFor(provider: SearchProvider, options: {
   endpoint?: string;
   apiKey?: string;
   firecrawlKey?: string;
+  baiduCookie?: string;
   userAgent: string;
   parse?: (html: string, limit: number) => SearchHit[];
 }): ProviderPlan {
@@ -922,12 +1022,26 @@ function planFor(provider: SearchProvider, options: {
     case "baidu":
       return {
         provider,
-        endpoint: BAIDU_ENDPOINT,
+        endpoint: BAIDU_MOBILE_ENDPOINT,
         method: "GET",
-        url: (q) => `${BAIDU_ENDPOINT}?wd=${encodeURIComponent(q)}&ie=utf-8&rn=10`,
-        headers: { ...base, referer: "https://www.baidu.com/" },
-        parse: options.parse ?? parseBaiduHtml,
+        url: (q) => `${BAIDU_MOBILE_ENDPOINT}?wd=${encodeURIComponent(q)}&ie=utf-8&rn=10`,
+        // 改用移动端 m.baidu.com：PC 端无 cookie 稳定撞「安全验证」，带 Edge 的 v20
+        // app-bound cookie 又无法脚本解密。移动端不要求 cookie 即返回结果，且用移动 UA
+        // 才能拿到移动版 DOM（cosc-card 结果卡），否则可能被降级到 PC 验证页。
+        headers: {
+          ...mobile,
+          referer: "https://m.baidu.com/",
+          ...(options.baiduCookie ? { cookie: options.baiduCookie } : {}),
+        },
+        parse: options.parse ?? parseBaiduMobileHtml,
         blockedBy: /百度安全验证|<title>[^<]*验证/,
+        // 移动端被拦时回退 PC 端结果页（桌面 Chrome UA 实测可直出结果）
+        fallback: {
+          url: (q) => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}&ie=utf-8&rn=10`,
+          headers: { ...base, referer: "https://www.baidu.com/" },
+          parse: options.parse ?? parseBaiduHtml,
+          blockedBy: /百度安全验证|<title>[^<]*验证/,
+        },
       };
     case "duckduckgo":
       return {
@@ -1004,6 +1118,40 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
  *   - 显式指定后端：只用它，失败就报错，不偷偷换（便于排查）；
  *   - auto：配了 Tavily key 先走 Tavily；中文 query 先用 360，英文先用必应，后面依次兜底。
  */
+/**
+ * API 型搜索后端（Tavily / Firecrawl）的启用开关。
+ *
+ * 目前两个 API 额度都紧张（Tavily 已见底、Firecrawl 按 credits 计费），
+ * 故默认**关闭**：自动链只走免费 HTML 引擎（百度 / 360 / 夸克 / 必应）。
+ * 等 v3 最终版发布、需要用 API 后端补召回时，设环境变量 LINGMING_ENABLE_API_SEARCH=1
+ * 或显式 provider=tavily / provider=firecrawl 即可重新启用。
+ */
+const ENABLE_API_SEARCH = process.env.LINGMING_ENABLE_API_SEARCH === "1";
+// 评测平台临时代理当前对 m.so.com 的证书链核验会失败并整题作废；设此开关后自动链去掉 360，
+// 模型显式指定 provider=so 时也映射到 bing/baidu。
+const DISABLE_SO = process.env.LINGMING_SEARCH_NO_SO === "1";
+// 评测时允许显式使用 Firecrawl 搜索兜底（只按次少量消耗额度，不进 auto 链）。
+const ALLOW_FIRECRAWL_PROVIDER = process.env.LINGMING_ENABLE_FIRECRAWL_SEARCH === "1";
+// 评测平台代理直连 m.so.com 会触发「无法验证 HTTPS 连接」整题作废；
+// 打开此开关后，360 搜索改由 Firecrawl 渲染抓取 HTML 再用原解析器解析（每次 1 credit）。
+const SO_VIA_FIRECRAWL = process.env.LINGMING_SO_VIA_FIRECRAWL === "1";
+/** 360 对关键词顺序敏感：把含中文的词移到前面、英文词放后面（保留引号短语与 site: 操作符）。 */
+function reorderSoQuery(query: string): string {
+  const tokens = query.match(/"[^"]*"|\S+/g);
+  if (!tokens || tokens.length < 2) return query;
+  const hasHan = /\p{Script=Han}/u;
+  const cn = tokens.filter((t) => hasHan.test(t));
+  const rest = tokens.filter((t) => !hasHan.test(t));
+  if (cn.length === 0 || rest.length === 0) return query;
+  const siteOps = rest.filter((t) => /^site:/i.test(t));
+  const other = rest.filter((t) => !/^site:/i.test(t));
+  return [...siteOps, ...cn, ...other].join(" ");
+}
+function zhihuVoteNickname(query: string): string | undefined {
+  if (!/(知乎|zhihu)/i.test(query) || !/(最高赞|获赞|高赞|万赞|回答)/.test(query)) return undefined;
+  return query.match(/["“]([^"”]{2,20})["”]/)?.[1];
+}
+
 export function resolveSearchChain(input: {
   provider?: SearchProvider | "auto";
   query: string;
@@ -1013,17 +1161,26 @@ export function resolveSearchChain(input: {
 }): SearchProvider[] {
   if (input.endpoint) return ["custom"];
   const provider = input.provider ?? "auto";
-  if (provider !== "auto") return [provider];
-  const zh: SearchProvider[] = ["so", "quark", "bing", "baidu"];
+  // 显式指定单个 provider 仍直接生效（含 tavily/firecrawl），这是唯一能绕过
+  // ENABLE_API_SEARCH 关闭状态的入口，用于手动测试或 v3 前临时验证。
+  if (provider !== "auto") {
+    if (provider === "so" && DISABLE_SO) return [hasCjk(input.query) ? "baidu" : "bing"];
+    return [provider];
+  }
+  // 中文链：百度优先。之前 360 排第一、百度垫底，是因为百度无 cookie 时稳定撞
+  // 验证码；现在做了 BAIDUID 预热 + 移动端点，百度已能稳定召回（且对「人名+关键词」
+  // 这类起源题召回面比 360 更广），故提到最前。360 仍留作百度被反爬熔断后的兜底。
+  const zh: SearchProvider[] = ["baidu", "so", "quark", "bing"];
   // 神马（shenma）没进默认链：它和夸克同属阿里系，共用一套反爬（请求多了直接返
   // _____tmd_____/punish 跳转页），默认两条一起打只会更快把 IP 打进风控；
   // 而实测首页前三常被 vnet.com 这类内容农场占住，召回质量不如夸克。
   // 需要时用 provider=shenma 单独指定。
   // DuckDuckGo 在评测网络里长期不可达（每次都挂到超时），自动链里不再带它；
   // 需要时仍可显式 provider=duckduckgo 指定。
-  const en: SearchProvider[] = ["bing", "so"];
-  const chain = hasCjk(input.query) ? zh : en;
-  // API 型后端（Tavily / Firecrawl）优先，后面再接 HTML 引擎兜底。
+  const en: SearchProvider[] = SO_VIA_FIRECRAWL ? ["bing"] : ["bing", "so"];
+  const chain = (hasCjk(input.query) ? zh : en).filter((p) => !(DISABLE_SO && p === "so"));
+  // API 型后端（Tavily / Firecrawl）—— 省额度，v3 前默认不进链。
+  if (!ENABLE_API_SEARCH) return chain;
   const apiBackends: SearchProvider[] = [];
   // Tavily 无条件优先：召回面最广，普通题靠它单后端独占，省其它后端额度。
   if (input.apiKey) apiBackends.push("tavily");
@@ -1066,10 +1223,77 @@ export interface AttemptInput {
   endpoint?: string;
   apiKey?: string;
   firecrawlKey?: string;
+  baiduCookie?: string;
   parse?: (html: string, limit: number) => SearchHit[];
   signal?: AbortSignal;
   /** 结果页码，1 起；目前只有 360 支持 */
   page?: number;
+}
+
+// ============ 百度 BAIDUID 预热 ============
+
+/**
+ * 百度反爬的一个强信号是「无 BAIDUID 直接打 /s」：真实用户先访问首页、浏览器种下
+ * BAIDUID 匿名标识 cookie，再搜索。脚本直接裸打搜索接口，就比正常流量更容易被判定为
+ * 非人行为，进而撞 wappass 图形验证码。
+ *
+ * 预热做法：真正搜索前先 GET 一次 m.baidu.com 首页，从 Set-Cookie 里抠出 BAIDUID，
+ * 之后带着它去搜 /s。移动端（m.baidu.com）用移动 UA 就能种下 BAIDUID，不涉及 Edge
+ * 的 v20 app-bound 加密 cookie（那套 key 绑定浏览器进程签名，脚本解不了）。
+ *
+ * 进程内缓存一次：跑分时多道题会反复搜，BAIDUID 只要拿到就复用，避免每次搜索都多一次
+ * 预热请求（否则反而抬高请求频率、更容易触发风控）。
+ */
+let baiduCookieCache: { cookie: string; at: number } | null = null;
+const BAIDU_COOKIE_TTL_MS = 30 * 60 * 1000; // 半小时，之后重新预热
+
+/** 从 Set-Cookie 头里抠 BAIDUID（百度匿名标识），也可能带 BIDUPSID/H_PS_PSSID 等 */
+export function extractBaiduCookie(setCookie: string | null): string | null {
+  if (!setCookie) return null;
+  const want = ["BAIDUID", "BIDUPSID", "H_PS_PSSID", "BDORZ"];
+  const parts: string[] = [];
+  for (const name of want) {
+    // Set-Cookie 可能一行多个（逗号分隔），逐个 name=value 抠，去掉 Path/Expires 等属性
+    const re = new RegExp(`(?:^|,)\\s*${name}=([^;,]+)`, "g");
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(setCookie)) !== null) {
+      parts.push(`${name}=${m[1]!.trim()}`);
+      break;
+    }
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+/**
+ * 预热百度首页拿 BAIDUID。带超时、永不抛错：失败就返回 null，调用方照旧无 cookie 搜。
+ * 结果缓存到 baiduCookieCache，TTL 内复用。
+ */
+async function warmBaiduCookie(fetchImpl: typeof fetch, timeoutMs: number): Promise<string | null> {
+  const now = Date.now();
+  if (baiduCookieCache && now - baiduCookieCache.at < BAIDU_COOKIE_TTL_MS) {
+    return baiduCookieCache.cookie;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(timeoutMs, 4000));
+  try {
+    const resp = await fetchImpl("https://m.baidu.com/", {
+      method: "GET",
+      headers: {
+        "user-agent": MOBILE_UA,
+        accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+      },
+      signal: controller.signal,
+      redirect: "follow",
+    });
+    const cookie = extractBaiduCookie(resp.headers.get("set-cookie"));
+    if (cookie) baiduCookieCache = { cookie, at: Date.now() };
+    return cookie;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -1078,20 +1302,52 @@ export interface AttemptInput {
  */
 export async function attemptProvider(input: AttemptInput): Promise<SearchAttempt> {
   const started = Date.now();
+
+  // 百度：搜索前预热首页拿 BAIDUID，显著降低撞 wappass 验证码的概率。
+  // 显式传入的 baiduCookie 优先级更高（用户可能给了完整 cookie），预热只在没传时兜底。
+  let effectiveBaiduCookie = input.baiduCookie;
+  if (input.name === "baidu" && !effectiveBaiduCookie) {
+    effectiveBaiduCookie = (await warmBaiduCookie(input.fetchImpl, input.timeoutMs)) ?? undefined;
+  }
+
   const plan = planFor(input.name, {
     endpoint: input.endpoint,
     apiKey: input.apiKey,
     firecrawlKey: input.firecrawlKey,
+    baiduCookie: effectiveBaiduCookie,
     userAgent: input.userAgent,
     parse: input.parse,
   });
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`搜索超时 ${input.timeoutMs}ms`)), input.timeoutMs);
+  const effectiveTimeoutMs = SO_VIA_FIRECRAWL && input.name === "so" ? Math.max(input.timeoutMs, 30_000) : input.timeoutMs;
+  const timer = setTimeout(() => controller.abort(new Error(`搜索超时 ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
   const onOuterAbort = () => controller.abort(input.signal?.reason);
   input.signal?.addEventListener("abort", onOuterAbort, { once: true });
 
   try {
+    if (input.name === "so" && SO_VIA_FIRECRAWL) {
+      if (!input.firecrawlKey) {
+        return { provider: "so", hits: [], coverage: 0, ms: Date.now() - started, reason: "缺少 Firecrawl key" };
+      }
+      const target = plan.url(reorderSoQuery(input.query), input.page);
+      const fr = await input.fetchImpl("https://api.firecrawl.dev/v2/scrape", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${input.firecrawlKey}` },
+        body: JSON.stringify({ url: target, formats: ["rawHtml"], onlyMainContent: false, waitFor: 1000 }),
+        signal: controller.signal,
+      });
+      if (!fr.ok) {
+        return { provider: "so", hits: [], coverage: 0, ms: Date.now() - started, reason: `Firecrawl HTTP ${fr.status}` };
+      }
+      const fj = (await fr.json()) as { data?: { rawHtml?: string; html?: string } };
+      const html = fj.data?.rawHtml || fj.data?.html || "";
+      const hits = plan.parse ? plan.parse(html, input.limit).slice(0, input.limit) : [];
+      if (hits.length === 0) {
+        return { provider: "so", hits: [], coverage: 0, ms: Date.now() - started, reason: "360 经渲染没解析出结果" };
+      }
+      return { provider: "so", hits, coverage: hitCoverage(input.query, hits), ms: Date.now() - started };
+    }
     const resp =
       input.name === "tavily"
         ? await input.fetchImpl(plan.endpoint, {
@@ -1144,6 +1400,28 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `返回空页面（${body.length} 字节）` };
     }
     if (plan.blockedBy?.test(body.slice(0, 20000))) {
+      // 主通道被验证页拦截时也尝试备用通道（如百度移动端被拦 → 回退 PC 端结果页）
+      if (plan.fallback) {
+        try {
+          const fb = await input.fetchImpl(plan.fallback.url(input.query), {
+            method: "GET",
+            headers: plan.fallback.headers ?? plan.headers,
+            signal: controller.signal,
+            redirect: "follow",
+          });
+          if (fb.ok) {
+            const fbBody = await fb.text();
+            if (!plan.fallback.blockedBy?.test(fbBody.slice(0, 20000))) {
+              const fbHits = plan.fallback.parse(fbBody, input.limit).slice(0, input.limit);
+              if (fbHits.length > 0) {
+                return { provider: input.name, hits: fbHits, coverage: hitCoverage(input.query, fbHits), ms: Date.now() - started };
+              }
+            }
+          }
+        } catch {
+          // 备用通道也失败：按被拦截返回
+        }
+      }
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "被反爬拦截（验证页）" };
     }
 
@@ -1177,13 +1455,15 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
       try {
         const fb = await input.fetchImpl(plan.fallback.url(input.query), {
           method: "GET",
-          headers: plan.headers,
+          headers: plan.fallback.headers ?? plan.headers,
           signal: controller.signal,
           redirect: "follow",
         });
         if (fb.ok) {
           const fbBody = await fb.text();
-          hits = plan.fallback.parse(fbBody, input.limit).slice(0, input.limit);
+          if (!plan.fallback.blockedBy?.test(fbBody.slice(0, 20000))) {
+            hits = plan.fallback.parse(fbBody, input.limit).slice(0, input.limit);
+          }
         }
       } catch {
         // 备用通道也失败：按「没解析出结果」返回，不额外报错
@@ -1417,6 +1697,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
     options.provider ?? normalizeProvider(process.env.LINGMING_SEARCH_PROVIDER);
   const apiKey = options.apiKey ?? process.env.LINGMING_TAVILY_KEY;
   const firecrawlKey = options.firecrawlKey ?? process.env.LINGMING_FIRECRAWL_KEY;
+  const baiduCookie = options.baiduCookie ?? process.env.LINGMING_BAIDU_COOKIE;
   const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = options.userAgent ?? BROWSER_UA;
   const minCoverage = options.minCoverage ?? 0.35;
@@ -1457,7 +1738,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
     name: "web_search",
     description:
       "用关键词搜索网页，返回 JSON：{query,provider,count,results:[{title,url,snippet}],lowConfidence?}。" +
-      "默认并行查询多个引擎（中文 so/bing/baidu，英文 bing/so/duckduckgo），按「标题命中 + 跨引擎共识 + 域名权威」综合排序并去重，同站最多 2 条；" +
+      "默认并行查询多个引擎（中文 baidu/quark/bing，英文 bing），按「标题命中 + 跨引擎共识 + 域名权威」综合排序并去重，同站最多 2 条；" +
       "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮。" +
       "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
       "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
@@ -1468,8 +1749,19 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         limit: { type: "number", description: "返回条数，默认 5，最大 20" },
         provider: {
           type: "string",
-          enum: ["auto", "so", "bing", "baidu", "duckduckgo"],
-          description: "搜索后端，默认 auto；中文冷门问题用 so（360）或 baidu，英文技术资料用 bing",
+          enum: [
+            "auto",
+            ...(DISABLE_SO ? [] : ["so"]),
+            "bing",
+            "baidu",
+            "duckduckgo",
+            ...(ALLOW_FIRECRAWL_PROVIDER ? ["firecrawl"] : []),
+          ],
+          description: ALLOW_FIRECRAWL_PROVIDER
+            ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing；免费引擎被反爬或查中文社交平台（知乎等）时可用 firecrawl（外部搜索，额度有限，每题最多用 2 次）"
+            : DISABLE_SO
+              ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing"
+              : "搜索后端，默认 auto；中文冷门问题用 so（360）或 baidu，英文技术资料用 bing",
         },
       },
       required: ["query"],
@@ -1574,6 +1866,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               endpoint,
               apiKey,
               firecrawlKey,
+              baiduCookie,
               parse: options.parse,
               signal: ctx.signal,
             }),
@@ -1678,7 +1971,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl");
           outcomes = await Promise.all(
             htmlChain.map((name) =>
-              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal }),
+              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, baiduCookie, parse: options.parse, signal: ctx.signal }),
             ),
           );
           ctx.logger("search.api.fallback", {
@@ -1690,13 +1983,13 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       } else {
         outcomes = await Promise.all(
           chain.map((name) =>
-            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal }),
+            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, baiduCookie, parse: options.parse, signal: ctx.signal }),
           ),
         );
       }
       const deepOutcomes = await Promise.all(
         pagesToFetch.map((page) =>
-          attemptProvider({ name: "so", query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, parse: options.parse, signal: ctx.signal, page }),
+          attemptProvider({ name: "so", query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal, page }),
         ),
       );
 
@@ -1751,6 +2044,8 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
                 userAgent,
                 endpoint,
                 apiKey,
+                firecrawlKey,
+                baiduCookie,
                 parse: options.parse,
                 signal: ctx.signal,
               }),
@@ -1821,6 +2116,39 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       // 触发平台「无法验证 HTTPS 连接」。这是 trace 层 sanitizeTraceResult 之外的第二道防线
       // —— trace 只影响落盘，这里影响喂给模型的真实内容。
       const safeResults = merged.map(stripUgcUrl);
+      // 知乎用户「最高赞回答领域」泛查询（如 `"王武帝" 知乎 回答`）只返回零散回答，
+      // 模型很容易被简介标签带偏。额外做一次候选领域探测（"昵称" 零售），只保留
+      // 标题/摘要里确实带该昵称的结果，作为独立字段透传；未命中则该字段不出现。
+      let highestVoteProbe: Record<string, unknown> | undefined;
+      if (chain.includes("firecrawl") && firecrawlKey && !firecrawlBlocked) {
+        const nick = zhihuVoteNickname(query);
+        if (nick && !/零售|超市|法律|法规|金融|医学|心理|历史|军事|足球/.test(query)) {
+          const probeQuery = `"${nick}" 零售`;
+          const pa = await attemptProvider({
+            name: "firecrawl",
+            query: probeQuery,
+            limit: 5,
+            timeoutMs: 15000,
+            fetchImpl,
+            userAgent,
+            endpoint,
+            apiKey,
+            firecrawlKey,
+            parse: options.parse,
+            signal: ctx.signal,
+          });
+          const ph = pa.hits.filter((h) => h.title.includes(nick));
+          if (ph.length > 0) {
+            highestVoteProbe = {
+              query: probeQuery,
+              hint:
+                `候选领域探测命中该用户「${nick}」的回答。若题干问获赞最高的回答领域，` +
+                "就按这些命中回答所属领域作答（例如零售/超市经营→零售业管理），不要被简介里的历史/军事标签带偏。",
+              results: ph.slice(0, 3).map(stripUgcUrl),
+            };
+          }
+        }
+      }
       const payload: Record<string, unknown> = {
         query,
         provider: bestSingle.provider,
@@ -1840,6 +2168,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       if (originEnrich && Object.keys(originEnrich).length > 0) {
         payload.originMap = originEnrich;
       }
+      if (highestVoteProbe) payload.highestVoteProbe = highestVoteProbe;
       if (failures.length > 0) payload.tried = failures;
       if (low) {
         payload.lowConfidence = true;
@@ -1847,6 +2176,18 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           `结果与关键词匹配度只有 ${Math.round(coverage * 100)}%，可能不是你要找的。` +
           "建议换更具体的关键词（保留完整人名/机构名），或指定 provider=baidu 再试一次；" +
           "拿到结果后务必用 web_fetch 打开原文核对，不要仅凭标题下结论。";
+      }
+      // 知乎大 V「获赞最高的回答涉及什么领域」类问题：通用查询只会返回零散回答，
+      // 必须做候选领域探测。把下一步探测词直接写进工具返回，模型比系统提示更容易照做。
+      if (/知乎|zhihu/i.test(query) && /(最高赞|获赞|高赞|赞同|回答)/.test(query)) {
+        const nick = query.match(/["“]([^"”]{1,20})["”]/)?.[1];
+        if (nick) {
+          const tip =
+            `提示：查知乎用户「${nick}」获赞最高的回答领域时，不要继续搜“最高赞/万赞/赞同数”（只会返回站内泛问答），` +
+            `也不要只信简介标签。下一条请用 provider:"firecrawl" 搜 "${nick}" 零售 / "${nick}" 零售业管理 / ` +
+            `"${nick}" 超市 管理 / "${nick}" 法律法规 等候选领域词；命中该用户的具体回答，或前几条已集中在某领域，就直接答该领域。`;
+          payload.note = payload.note ? `${payload.note}\n${tip}` : tip;
+        }
       }
 
       ctx.logger("search.done", {

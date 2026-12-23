@@ -32,6 +32,7 @@ import {
   hitCoverage,
   normalizeProvider,
   parseBaiduHtml,
+  parseBaiduMobileHtml,
   parseDuckDuckGoHtml,
   parseFirecrawlJson,
   parseQkHtml,
@@ -191,7 +192,7 @@ test("配置优先级：命令行 > LINGMING_* > DEEPSEEK_* > 默认", () => {
   assert.equal(config.apiKey, "k-lingming");
   assert.equal(config.model, "deepseek-reasoner");
   assert.equal(config.baseUrl, "https://api.deepseek.com");
-  assert.deepEqual(config.tools, ["web_search", "web_fetch", "extract_links", "extract_images", "save_markdown"]);
+  assert.deepEqual(config.tools, ["web_search", "web_fetch", "extract_links", "extract_images", "read_image", "save_markdown"]);
 
   const overridden = resolveConfig({ hosts: [], json: false, quiet: false, model: "cli-model" }, env);
   assert.equal(overridden.model, "cli-model");
@@ -572,6 +573,34 @@ test("web_search 解析百度：取 mu 属性里的真实地址", () => {
   assert.equal(hits[1]!.snippet, "爆料者是剧组美工张铁牛");
 });
 
+test("web_search 解析百度移动版：取 data-log JSON 的 mu、s-text 标题、s-data 摘要", () => {
+  const html = `
+<div class="c-result result" srcid="1" data-log='{"fm":"alop","mu":"https://news.test/a.htm","logCommonInfo":{}}'>
+  <div class="c-result-content">
+    <article class="cosc-card">
+      <h3 class="cosc-title"><span class="cosc-title-slot"><a href="https://m.baidu.com/from=0/..."><span class="tts-b-hl"><!--s-text-->薄肌理论<em>孙浩然</em>首倡<!--/s-text--></span></span></a></span></h3>
+      <div data-module="pure-summary">
+        <!--s-data:{"summaryData":{"generalLines":[{"data":[{"text":"孙浩然，本科在读，最早提出\\u201c喝大水练薄肌睡大觉\\u201d这套口号"}]}]}}-->
+      </div>
+    </article>
+  </div>
+</div>
+<div class="c-result result" srcid="2" data-log='{"fm":"alop","mu":"https://news.test/b.htm"}'>
+  <div class="c-result-content">
+    <article class="cosc-card">
+      <h3 class="cosc-title"><span class="cosc-title-slot"><!--s-text-->相关搜索<!--/s-text--></span></h3>
+      <div data-module="pure-summary"><!--s-data:{"summaryData":{}}--></div>
+    </article>
+  </div>
+</div>`;
+  const hits = parseBaiduMobileHtml(html, 5);
+  assert.equal(hits.length, 1, "相关搜索这种非结果卡应被过滤");
+  assert.equal(hits[0]!.url, "https://news.test/a.htm");
+  assert.equal(hits[0]!.title, "薄肌理论孙浩然首倡");
+  assert.match(hits[0]!.snippet, /孙浩然/);
+  assert.match(hits[0]!.snippet, /喝大水练薄肌睡大觉/);
+});
+
 test("web_search 解析神马/夸克：同一套 qk 模板，取块内外链并跳过站内链接", () => {
   const html = `
 <div class="sc sc_structure_template_normal" data-sc="{&quot;ads&quot;:0}">
@@ -622,17 +651,19 @@ test("代理：认 HTTPS_PROXY/HTTP_PROXY 的大小写两种写法，没配时�
   assert.equal(proxyFetch({}), fetch);
 });
 
-test("搜索链自动路由：中文走 360/神马/夸克，英文走必应，配了 Tavily key 则优先 Tavily", () => {
-  assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["so", "quark", "bing", "baidu"]);
+test("搜索链自动路由：中文走 百度/360/夸克/必应，英文走必应，API 后端默认关闭省额度", () => {
+  assert.deepEqual(resolveSearchChain({ query: "湛江沙虫酸奶是谁提出的创意" }), ["baidu", "so", "quark", "bing"]);
   assert.deepEqual(resolveSearchChain({ query: "python asyncio tutorial" }), ["bing", "so"]);
+  // API 后端（Tavily/Firecrawl）默认关闭省额度：即使传了 key 也不进自动链，v3 再启用
   assert.deepEqual(resolveSearchChain({ query: "张铁牛是谁", apiKey: "tvly-x" }), [
-    "tavily",
+    "baidu",
     "so",
     "quark",
     "bing",
-    "baidu",
   ]);
   assert.deepEqual(resolveSearchChain({ query: "x", endpoint: "https://searx.test/search" }), ["custom"]);
+  // 显式指定 provider 仍可绕过关闭状态，用于手动测试
+  assert.deepEqual(resolveSearchChain({ provider: "tavily", query: "x", apiKey: "tvly-x" }), ["tavily"]);
   assert.equal(normalizeProvider("360"), "so");
   assert.equal(normalizeProvider("神马"), "shenma");
   assert.equal(normalizeProvider("quark"), "quark");
@@ -645,6 +676,12 @@ test("web_search 并行打多个引擎并融合结果：一家跑偏不拖累整
   const fakeFetch = (async (input: string | URL | Request) => {
     const url = String(input);
     calls.push(url);
+    // 百度移动端搜索前会先预热 m.baidu.com 首页拿 BAIDUID（降低撞验证码概率）
+    if (url === "https://m.baidu.com/") {
+      return new Response("<html>百度首页</html>", {
+        headers: { "content-type": "text/html", "set-cookie": "BAIDUID=TEST123:FG=1; path=/; domain=.baidu.com" },
+      });
+    }
     if (url.includes("so.com")) {
       // 360 这次只回了无关内容（模拟页面改版 / 被降级）
       return new Response(SO_HTML.replace(/沙虫|酸奶|湛江/g, "旅游"), { headers: { "content-type": "text/html" } });
@@ -674,10 +711,13 @@ test("web_search 并行打多个引擎并融合结果：一家跑偏不拖累整
   assert.ok((payload.engines ?? []).includes("bing"));
   assert.equal(payload.results[0]!.url, "https://news.test/1");
   // 并行：中文链上的每个引擎都被调用，不再"第一家失败才换下一家"
-  assert.equal(calls.length, 4);
+  // （4 个搜索请求 + 百度 1 次 BAIDUID 预热请求 + 百度移动端解析 0 条时回落 PC 端 1 次 = 6）
+  assert.equal(calls.length, 6);
   assert.ok(calls.some((c) => c.includes("so.com")));
   assert.ok(calls.some((c) => c.includes("quark.sm.cn")));
   assert.ok(calls.some((c) => c.includes("bing.com")));
+  // 百度搜索前确实做了 BAIDUID 预热
+  assert.ok(calls.some((c) => c === "https://m.baidu.com/"));
 });
 
 test("mergeHits：按相关性重排、按 URL 去重，不偏袒某一家引擎", () => {
@@ -854,30 +894,25 @@ test("firecrawl：normalizeProvider 识别 firecrawl/fc", () => {
   assert.equal(normalizeProvider("fc"), "firecrawl");
 });
 
-test("firecrawl：热梗/起源题才与 tavily 并行进链，普通题不启用", () => {
-  // 热梗题（含「理论」标记词）：Tavily + Firecrawl 并行进链
+test("firecrawl：默认关闭省额度，热梗/起源题也走 HTML 链，显式 provider 才启用", () => {
+  // API 后端默认关闭（LINGMING_ENABLE_API_SEARCH 未设 1）：即使传了 key，
+  // 热梗/起源题也只走免费 HTML 链（百度优先），不进 tavily/firecrawl
   const meme = resolveSearchChain({ query: "喝大水 练薄肌 睡大觉 是什么梗", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(meme.slice(0, 2), ["tavily", "firecrawl"]);
-  assert.ok(meme.includes("so"));
+  assert.ok(!meme.includes("tavily"));
+  assert.ok(!meme.includes("firecrawl"));
+  assert.equal(meme[0], "baidu");
 
-  // 起源题（含「最早提出者」标记词）：同样并行
+  // 起源题同理
   const origin = resolveSearchChain({ query: "喝大水 练薄肌 睡大觉 最早提出者", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(origin.slice(0, 2), ["tavily", "firecrawl"]);
+  assert.ok(!origin.includes("tavily"));
+  assert.ok(!origin.includes("firecrawl"));
 
-  // 普通题：Firecrawl 不进链，只 Tavily 独占，省额度
+  // 普通题：纯 HTML 链
   const general = resolveSearchChain({ query: "python asyncio 教程", apiKey: "tv-xxx", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(general.slice(0, 1), ["tavily"]);
+  assert.ok(!general.includes("tavily"));
   assert.ok(!general.includes("firecrawl"));
 
-  // 只配 Firecrawl 没配 Tavily 的热梗题：Firecrawl 单独进链
-  const onlyFc = resolveSearchChain({ query: "喝大水 练薄肌 什么梗", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(onlyFc.slice(0, 1), ["firecrawl"]);
-
-  // 只配 Firecrawl 没配 Tavily 的普通题：Firecrawl 不进链，直接走 HTML 引擎
-  const onlyFcGeneral = resolveSearchChain({ query: "python 教程", firecrawlKey: "fc-xxx" });
-  assert.deepEqual(onlyFcGeneral.slice(0, 1), ["so"]);
-
-  // 显式指定 firecrawl：无论题型都只查它，不偷偷换
+  // 显式指定 firecrawl：无论题型都只查它，不偷偷换（这是关闭状态下的唯一启用入口）
   const explicit = resolveSearchChain({ provider: "firecrawl", query: "x", firecrawlKey: "fc-xxx" });
   assert.deepEqual(explicit, ["firecrawl"]);
 });

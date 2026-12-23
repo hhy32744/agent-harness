@@ -751,7 +751,7 @@ test("isVisionRejection / stripImages：只把 4xx 当协议拒绝，降级时�
 
 // ---------------------------------------------------------------- 收尾预算
 
-test("FinalizeLLM：最后两轮摘掉工具并要求直接作答", async () => {
+test("FinalizeLLM：最后两轮保留工具 schema、追加收尾指令并要求直接作答", async () => {
   const seen: Array<{ tools: number; toldToFinish: boolean }> = [];
   const inner = {
     name: "inner",
@@ -770,12 +770,71 @@ test("FinalizeLLM：最后两轮摘掉工具并要求直接作答", async () => 
 
   assert.deepEqual(
     seen.map((s) => s.tools),
-    [1, 1, 1, 1, 1, 1, 1, 1, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
   );
   assert.deepEqual(
     seen.map((s) => s.toldToFinish),
     [false, false, false, false, false, false, false, false, true, true],
   );
+});
+
+test("FinalizeLLM：收尾时模型还想调工具，会回灌「工具已停用」后再追问，不把工具调用当答案", async () => {
+  let n = 0;
+  const seen: Array<{ tools: number; hasToolResult: boolean }> = [];
+  const inner = {
+    name: "inner",
+    chat: async (req: { messages: Message[]; tools: unknown[] }) => {
+      n += 1;
+      seen.push({ tools: req.tools.length, hasToolResult: req.messages.some((m) => m.role === "tool") });
+      if (n >= 9 && n <= 10) {
+        return {
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: "c1", name: "web_fetch", args: { url: "https://example.com" } }],
+        };
+      }
+      return { role: "assistant", content: "最终答案", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 10);
+  for (let i = 0; i < 8; i += 1) await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "t" } as never] });
+  const reply = await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "t" } as never] });
+  assert.equal(reply.content, "最终答案");
+  assert.equal(reply.toolCalls.length, 0);
+  // 第 9~11 次是收尾阶段：保留 tools schema、回灌一次/两次「工具已停用」后拿到纯文本
+  const tail = seen.slice(8);
+  assert.deepEqual(
+    tail.map((s) => s.tools),
+    [1, 1, 1],
+  );
+  assert.deepEqual(
+    tail.map((s) => s.hasToolResult),
+    [false, true, true],
+  );
+});
+
+test("FinalizeLLM：网关漏出的 DSML 工具调用文本会被识别为工具调用并追问，不透传为答案", async () => {
+  let n = 0;
+  const L = String.fromCharCode(60);
+  const R = String.fromCharCode(62);
+  const dsml =
+    `${L}｜DSML｜ calls${R}\n${L}｜DSML｜ invoke name="web_fetch"${R}\n` +
+    `${L}｜DSML｜ parameter name="url" string="true"${R}https://example.com${L}/｜DSML｜ parameter${R}\n` +
+    `${L}/｜DSML｜ invoke${R}\n${L}/｜DSML｜ calls${R}`;
+  const inner = {
+    name: "inner",
+    chat: async () => {
+      n += 1;
+      if (n === 9) return { role: "assistant", content: dsml, toolCalls: [] };
+      return { role: "assistant", content: "真正的答案", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 10);
+  for (let i = 0; i < 8; i += 1) await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "t" } as never] });
+  const reply = await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "t" } as never] });
+  assert.equal(reply.content, "真正的答案");
+  assert.equal(reply.toolCalls.length, 0);
+  assert.equal(n, 10);
 });
 
 test("FinalizeLLM：轮次极小时不会一上来就没收工具", async () => {

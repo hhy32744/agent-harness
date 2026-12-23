@@ -70,7 +70,7 @@ export class OpenAICompatibleClient implements LLMClient {
           }
         : {}),
       temperature: this.opts.temperature,
-      max_tokens: this.opts.maxTokens,
+      max_tokens: req.maxTokens ?? this.opts.maxTokens,
       stream: false,
     };
 
@@ -102,13 +102,11 @@ export class OpenAICompatibleClient implements LLMClient {
 
       const toolCalls = (choice.message.tool_calls ?? []).map(parseToolCall);
       // 推理模型（deepseek-v4.1-flash 等）会把思考放 reasoning_content，有时 content 为空。
-      // 此时把 reasoning_content 兜底为正文：空 content 会让 agent 停在原地空转，比多带几句思考严重得多。
-      // 只取推理内容里最后一段（通常是最终结论），避免把整段思考过程塞给上层。
+      // 绝不能把 reasoning_content 冒充最终正文：那会把半截胡话当答案提交（上游会重试空答复）。
       const rawContent = choice.message.content ?? "";
-      const fallback = rawContent.trim() !== "" ? rawContent : (choice.message.reasoning_content ?? "").trim();
       return {
         role: "assistant",
-        content: fallback,
+        content: rawContent,
         toolCalls,
         usage: data.usage
           ? {
@@ -144,6 +142,52 @@ export function toWireMessage(msg: Message): Record<string, unknown> {
     default:
       return { role: msg.role, content: msg.content };
   }
+}
+
+/**
+ * 推理模型在 content 为空时，会把整段思考塞进 reasoning_content。
+ * 这里按空行分段后，从末尾倒序找最后一个「不含自省语气词」的段（通常最接近最终结论）：
+ * 结论后面常跟着「让我再检查一遍」之类的自我怀疑，直接把最后一段当结论会取到自省。
+ * 只有一段时取末尾 500 字兜底；所有段都像自省时回退到「取最后一段」。
+ * 宁可少带思考，也不返回空 content。
+ */
+function lastReasoningSegment(reasoning: string): string {
+  const trimmed = reasoning.trim();
+  if (trimmed === "") return "";
+  const paragraphs = trimmed.split(/\n\s*\n/);
+  if (paragraphs.length === 1) {
+    return trimmed.slice(-500);
+  }
+  for (let i = paragraphs.length - 1; i >= 0; i--) {
+    const segment = (paragraphs[i] ?? "").trim();
+    if (segment !== "" && !hasSelfDoubtHint(segment)) {
+      return segment;
+    }
+  }
+  // 所有段都像自省时，回退到「取最后一段」的旧逻辑。
+  return (paragraphs[paragraphs.length - 1] ?? "").trim() || trimmed.slice(-500);
+}
+
+/**
+ * 自省/自我怀疑语气词：命中即认为该段不是最终结论。
+ * 中文词要锚定段首或写成具体短语，避免「答案：不对」「A、B、C 等等」这类正常结论被误伤；
+ * 英文词用 \b 词边界即可。
+ */
+const SELF_DOUBT_HINTS: RegExp[] = [
+  /^让我(再|重新)/,
+  /再检查/,
+  /^等等[，,]/,
+  /^不对[，,]/,
+  /重新(算|检查)/,
+  /\blet\s+me\b/i,
+  /\bi\s+need\b/i,
+  /\bwait\b/i,
+  /\breconsider/i,
+  /\bre-?check/i,
+];
+
+function hasSelfDoubtHint(segment: string): boolean {
+  return SELF_DOUBT_HINTS.some((re) => re.test(segment));
 }
 
 function parseToolCall(raw: WireToolCall): ToolCall {

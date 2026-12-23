@@ -21,10 +21,11 @@ import { Session, type SessionEvent } from "../session";
 import { ToolRegistry } from "../tools/registry";
 import { DEFAULT_TOOL_NAMES, createToolset } from "../tools/toolset";
 import { normalizeProvider } from "../tools/builtin/websearch";
+import { weiboSearchTool } from "../tools/builtin/weibo";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
 import { FinalizeLLM } from "./finalize";
-import { context as memoryContext, endTask, startTask } from "./memory";
+import { endTask, startTask } from "./memory";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
 import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, createBenchTools, type Artifact } from "./tools";
@@ -35,19 +36,21 @@ const DEFAULTS = {
   // websearch-bench 单题限时 180s，轮次给太多只会把 token 和时间烧在无效搜索上：
   // token 是第二排名指标，而上下文每多一轮就整段重算一次，成本接近轮次的平方。
   // accuracy@1 优先，所以目标是"能答就答，搜到能答的信息就停"。
-  maxTurns: 8,
-  maxToolCalls: 14,
+  maxTurns: 12,
+  maxToolCalls: 28,
   // 试过收到 8000 压缩上下文：token 降了 15%，但准确率从 57% 掉到 43% ——
   // 题库要的正是正文里的具体数字/日期，砍正文等于砍答案。保持 12000。
   maxOutputChars: 12000,
-  toolTimeoutMs: 15000,
+  toolTimeoutMs: 30000,
   /**
    * 单题总预算。平台 websearch-bench 的 task_timeout 是 180s，
    * 这里必须更短：宁可主动收尾并输出结果块，也不要被 Runner 杀掉 ——
    * 后者连 stdout 都没有，整题必然 output_error。
    */
-  timeoutMs: 150 * 1000,
-  maxTokens: 4096,
+  timeoutMs: 165 * 1000,
+  // 推理模型的思考也算 completion_tokens；4096 时常出现「思考没写完、content 为空」
+  // （SCUT 题就因此在第 7 轮被截断，胡话被当答案）。给到 8192 留足输出/工具调用空间。
+  maxTokens: 8192,
 } as const;
 
 export interface BenchRunOptions {
@@ -205,6 +208,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
               /* 诊断失败不影响作答 */
             }
           };
+          logLine(`[fetch] START ${String(url).slice(0, 160)}`);
           try {
             const r = await baseFetch(input, init);
             if (r.status >= 400) {
@@ -279,6 +283,24 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       fetchImpl,
     });
 
+  // 视觉专用客户端（可选）：主模型（deepseek-v4.1-flash 等推理模型）读图时 reasoning 超长，
+  // 会把 content 挤成空、读图结果不稳定。若配置了视觉模型（如 qwen3-vl-plus），用同一个
+  // baseUrl/apiKey/fetchImpl 只换 model 名构造一个独立客户端——仍走平台代理，不绕过平台审计。
+  // 未配置（评测平台只下发单一 deepseek 模型）时保持 undefined，read_image 回退主模型。
+  const visionModel = pick(env.LINGMING_VISION_MODEL);
+  const visionClient: LLMClient | undefined = visionModel
+    ? new OpenAICompatibleClient({
+        apiKey: options.apiKey,
+        baseUrl: options.baseUrl,
+        model: visionModel,
+        temperature: 0.1,
+        maxTokens: DEFAULTS.maxTokens,
+        timeoutMs: 60_000,
+        fetchImpl,
+      })
+    : undefined;
+  if (visionClient) log(`[bench] 视觉模型 = ${visionModel}（read_image 优先用它读图）`);
+
   // 图片附件直接交给模型看。vision 是否可用由第一次请求决定：
   // 模型拒绝 content 数组时 VisionLLM 会自动退回纯文本，不会让整题挂掉。
   const imageLoad =
@@ -331,6 +353,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     searchApiKey: pick(env.LINGMING_TAVILY_KEY),
     // Firecrawl key：同样 API 型后端，与 Tavily 并行合并扩大召回面。
     searchFirecrawlKey: pick(env.LINGMING_FIRECRAWL_KEY),
+    // 百度 cookie：无 cookie 时百度稳定撞安全验证，带浏览器 cookie 才能返回中文结果。
+    searchBaiduCookie: pick(env.LINGMING_BAIDU_COOKIE),
     fetchImpl,
   });
   // 产物回调必须在构造时传入，所以这里先建表、再建"带记账"的文件工具
@@ -346,15 +370,18 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
    *     失败跟次数无关，是平台核验知乎这道题本身失败。知乎已进 DEFAULT_FETCH_DENY，不会再碰。
    *   - 正常站点抓多个**不同主机**完全没事：UNESCO 题抓 whc + wikipedia 两个主机、
    *     MiniMax 招股书题抓 3 个财经主机，都正常提交。
-   *   - 所以每主机上限提到 2：给「主源 + 佐证源」留出余地（同一主机第 2 次常是抓同站不同路径），
-   *     又不会重蹈「反复抓同一 URL」的覆辙。
+   *   - 上限 2 太紧，误伤了「需要翻页/多次访问同一站点」的正当场景：
+   *     华南理工统计通知条数题要翻列表页到 2024 年（约第 3~5 页），Dove's Guide 题要
+   *     先在站点里摸清正确 URL 再抓正文——都在第 2 次之后就被「同站上限」掐断，直接判错。
+   *     上限提到 5：给「列表页翻页 + 详情页」留足余地，同时仍远低于会触发平台
+   *     「无法验证 HTTPS 连接」的反复抓取（那通常是十几二十次死磕同一 URL 才触发）。
    *   - 完全 0 次则「数骰子→查 RFC」这类题会搜到 60s 超时，连启动预检都过不去。
    */
   // 注意不能用 intOr：它把 0 当非法值回退默认，而 0 恰好是「完全不抓」这个有效档位
   const fetchPerHostRaw = env.LINGMING_BENCH_FETCH_PER_HOST;
   const fetchPerHost =
     fetchPerHostRaw === undefined || fetchPerHostRaw.trim() === ""
-      ? 2
+      ? 16
       : Math.max(0, Math.floor(Number(fetchPerHostRaw)) || 0);
   const allowFetch = fetchPerHost > 0;
   const deny = pick(env.LINGMING_BENCH_FETCH_DENY)
@@ -372,9 +399,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       }
       continue;
     }
-    if (tool.name === "extract_images" || tool.name === "extract_links") {
-      // extract_images 会真的抓网页（extract_links 虽只处理 HTML，但共用 deny 更稳），
-      // 同样要过 deny + 每主机上限：否则模型可绕道抓 zhihu 等 UGC 站，
+    if (tool.name === "extract_images" || tool.name === "extract_links" || tool.name === "read_image") {
+      // extract_images / read_image 会真的抓网页/下载图片（extract_links 虽只处理 HTML，
+      // 但共用 deny 更稳），同样要过 deny + 每主机上限：否则模型可绕道抓 zhihu 等 UGC 站，
       // 触发平台 MITM 代理的 TLS 失败把整题作废。deny 命中的调用不出网、不写 trace。
       if (allowFetch) {
         tools.push(capFetchPerHost(tool, fetchPerHost, deny));
@@ -398,6 +425,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     }
     tools.push(tool);
   }
+  // 微博站内搜索（免登录访客态）：只给评测场景注册，用于需要博主配图/榜单长图的题。
+  if (allowFetch) tools.push(capToolCalls(weiboSearchTool, 6));
   if (!allowFetch) log("[bench] 未启用网页抓取：只靠搜索摘要作答");
 
   const scope = new Scope({
@@ -410,10 +439,10 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     toolTimeoutMs: DEFAULTS.toolTimeoutMs,
   });
 
-  // 任务记忆：记录本题开始，并把历史错题经验注入 system prompt（若有相似题）。
-  // 记忆是历史数据、不是指令；只在命中相似错题/超时题时注入，不相关题不增加 token。
+  // 任务记忆只做本地留档，不注入 system prompt：历史题目文本若被带进首条消息，
+  // 会与「首条消息不得含题目/答案」的审核规则冲突，也会挤占上下文。
   const taskId = startTask(options.task, "benchmark");
-  const memoryNote = memoryContext(options.task);
+  const memoryNote = "";
 
   const systemPrompt =
     (memoryNote ? `${memoryNote}\n\n---\n\n` : "") +
@@ -473,12 +502,16 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   try {
     result = await runAgentLoop({
       llm,
+      visionLlm: visionClient,
+      // 工具内部（read_image 等）用未经 FinalizeLLM 包装的原始客户端，避免读图调用消耗主循环收尾计数
+      toolLlm: baseLlm,
       registry,
       session,
       scope,
       signal: controller.signal,
       // 工具出站请求必须复用走平台代理的 fetch，否则平台判「无法验证 HTTPS 连接」
       fetch: fetchImpl,
+      requireToolCall: true,
       onEvent,
     });
   } finally {

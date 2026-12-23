@@ -40,6 +40,16 @@ export interface LoopDeps {
   signal?: AbortSignal;
   /** 工具出站请求用的 fetch（评测环境里是走平台代理的版本）；不传则用全局 fetch */
   fetch?: typeof fetch;
+  /** 可选：视觉专用客户端，透传给 read_image 这类「看图」工具；不传则回退 llm */
+  visionLlm?: LLMClient;
+  /**
+   * 可选：透传给工具内部使用的 LLM（read_image 等）。与主循环的 llm 分开，
+   * 避免主循环的包装层（FinalizeLLM 的调用计数）被工具内部的读图调用误触发。
+   * 不传时回退 llm。
+   */
+  toolLlm?: LLMClient;
+  /** 评测模式：禁止零工具直接作答，至少调用一次工具后才允许收尾 */
+  requireToolCall?: boolean;
   /** 事件外抛，CLI 用来实时打印，测试用来断言 */
   onEvent?: (event: SessionEvent) => void;
 }
@@ -47,7 +57,7 @@ export interface LoopDeps {
 const ZERO_USAGE: TokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 
 export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
-  const { llm, registry, session, scope, signal, onEvent, fetch: toolFetch } = deps;
+  const { llm, visionLlm, toolLlm, registry, session, scope, signal, onEvent, fetch: toolFetch } = deps;
   const maxTurns = scope.policy.maxTurns;
   const maxToolCalls = scope.policy.maxToolCalls;
 
@@ -55,6 +65,9 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
   let turns = 0;
   let toolCallsUsed = 0;
   let lastText = "";
+  let emptyRetries = 0;
+  let budgetHit = false;
+  let toolEnforced = false;
 
   const emit = (type: Parameters<Session["record"]>[0], data: Record<string, unknown>, turn: number) => {
     const event = session.record(type, data, turn);
@@ -77,9 +90,41 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
         tools: registry.specs(),
         signal,
       });
-      session.append(assistant);
       usage = addUsage(usage, assistant.usage);
-      lastText = assistant.content;
+
+      // 模型有时只吐 reasoning、content 与 toolCalls 都为空（尤其推理模型撞到输出上限时）。
+      // 绝不能把空回复当最终答案结束，也不能拿 reasoning 冒充答案；明确催它继续。
+      if (assistant.toolCalls.length === 0 && assistant.content.trim() === "") {
+        if (emptyRetries < 2 && turns < maxTurns) {
+          emptyRetries += 1;
+          session.append({
+            role: "user",
+            content:
+              "你上一条回复只有思考过程，既没有正文也没有调用工具。请继续完成任务：需要资料就调用工具；如果信息已经够了，现在直接给出完整最终答复（第一句就是结论）。",
+          });
+          emit("tool.note", { event: "assistant.empty", detail: { retry: emptyRetries } }, turns);
+          continue;
+        }
+        // 仍为空：别把空串当最终答案，跳到统一收尾再要一次正文
+        break;
+      }
+
+      // 平台评分包含工具调用校验：不允许整题零工具、纯凭记忆直接作答。
+      // 第一轮若模型直接给答案但一次工具都没调，先催它补一次检索核验再提交。
+      if (deps.requireToolCall && assistant.toolCalls.length === 0 && toolCallsUsed === 0 && !toolEnforced && turns < maxTurns) {
+        toolEnforced = true;
+        session.append(assistant);
+        session.append({
+          role: "user",
+          content:
+            "在提交最终答复前，请先至少调用一次可用工具（web_search 或 web_fetch）检索核验上述答案；拿到工具结果后再重新输出完整的最终答复。",
+        });
+        emit("tool.note", { event: "assistant.tool_required" }, turns);
+        continue;
+      }
+
+      session.append(assistant);
+      if (assistant.content.trim() !== "") lastText = assistant.content;
       emit(
         "assistant.message",
         {
@@ -93,31 +138,18 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
 
       if (assistant.toolCalls.length === 0) {
         emit("session.end", { status: "completed", turns, toolCalls: toolCallsUsed }, turns);
-        return { status: "completed", text: assistant.content, turns, toolCalls: toolCallsUsed, usage };
+        return { status: "completed", text: assistant.content || lastText, turns, toolCalls: toolCallsUsed, usage };
       }
 
+      let executedThisTurn = 0;
       for (const call of assistant.toolCalls) {
         if (toolCallsUsed >= maxToolCalls) {
-          // 预算用尽：明确告诉模型"别调了"，并把它当成一次拒绝记录下来
-          session.append({
-            role: "tool",
-            toolCallId: call.id,
-            name: call.name,
-            content: `[budget] 工具调用次数已达上限 ${maxToolCalls}，请直接用已有信息作答。`,
-            isError: true,
-          });
-          emit("turn.limit", { reason: "tool_budget", maxToolCalls }, turns);
-          emit("session.end", { status: "tool_budget", turns, toolCalls: toolCallsUsed }, turns);
-          return {
-            status: "tool_budget",
-            text: lastText,
-            turns,
-            toolCalls: toolCallsUsed,
-            usage,
-          };
+          budgetHit = true;
+          break;
         }
 
         toolCallsUsed += 1;
+        executedThisTurn += 1;
         emit("tool.call", { name: call.name, args: call.args, callId: call.id }, turns);
 
         const toolMessage = await registry.invoke(call, {
@@ -125,6 +157,13 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
           sessionId: session.id,
           signal,
           fetch: toolFetch,
+          // 把 llm 也透传给工具：read_image 这类「看图」工具需要它做视觉 OCR。
+          // 评测环境里就是同一个 baseLlm（走平台代理），不额外新建客户端。
+          // 注意用未经 FinalizeLLM 包装的 toolLlm，否则工具内部调用会把收尾计数打乱。
+          llm: toolLlm ?? llm,
+          // 视觉专用客户端（若配置）：read_image 优先用它读图，避免主模型推理过长
+          // 把 content 挤空。未配置时为 undefined，工具内部回退到 llm。
+          visionLlm,
           logger: (event, detail) => {
             // 工具内部上报细粒度事件（抓取耗时、字节数等）
             emit("tool.note", { event, detail: detail as Record<string, unknown> }, turns);
@@ -143,25 +182,55 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
           turns,
         );
       }
+
+      if (budgetHit) {
+        // 预算用尽：本轮及未执行的调用都回填「工具已停用」，再走统一收尾让模型给出正文。
+        for (let j = executedThisTurn; j < assistant.toolCalls.length; j += 1) {
+          const call = assistant.toolCalls[j]!;
+          session.append({
+            role: "tool",
+            toolCallId: call.id,
+            name: call.name,
+            content: `[budget] 工具调用次数已达上限 ${maxToolCalls}，请直接用已有信息作答。`,
+            isError: true,
+          });
+        }
+        emit("turn.limit", { reason: "tool_budget", maxToolCalls }, turns);
+        break;
+      }
     }
 
-    emit("turn.limit", { reason: "max_turns", maxTurns }, turns);
+    if (!budgetHit) emit("turn.limit", { reason: "max_turns", maxTurns }, turns);
     // 兜底：预算耗尽前给模型一次"不带工具、只用已有信息作答"的机会。
     // 否则它若一直在调工具，最后一轮的 content 是空串，用户只会看到"没有文本答复"。
-    const lastChance = await llm.chat({
-      messages: [
-        ...session.messages,
-        {
-          role: "system",
-          content:
-            "工具预算已用尽。请停止调用任何工具，直接用你已经搜到的信息，简洁地回答用户最初的问题。",
-        },
-      ],
+    const finalMessages: Array<{ role: "system" | "user"; content: string }> = [
+      {
+        role: "system",
+        content: budgetHit
+          ? `工具调用次数已达上限 ${maxToolCalls}，工具已全部停用。请停止调用任何工具，直接用你已经搜到的信息，简洁地回答用户最初的问题。`
+          : "工具预算已用尽。请停止调用任何工具，直接用你已经搜到的信息，简洁地回答用户最初的问题。",
+      },
+    ];
+    let lastChance = await llm.chat({
+      messages: [...session.messages, ...finalMessages],
       tools: [],
       signal,
     });
-    session.append(lastChance);
     usage = addUsage(usage, lastChance.usage);
+    for (let retry = 0; retry < 2 && lastChance.content.trim() === ""; retry += 1) {
+      lastChance = await llm.chat({
+        messages: [
+          ...session.messages,
+          ...finalMessages,
+          { role: "assistant", content: "（上一轮没有输出正文）", toolCalls: [] },
+          { role: "user", content: "现在直接输出最终答案正文，第一句就是结论，不要再只写思考过程。" },
+        ],
+        tools: [],
+        signal,
+      });
+      usage = addUsage(usage, lastChance.usage);
+    }
+    session.append(lastChance);
     emit(
       "assistant.message",
       {
@@ -172,8 +241,15 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
       },
       turns + 1,
     );
-    emit("session.end", { status: "max_turns", turns, toolCalls: toolCallsUsed }, turns);
-    return { status: "max_turns", text: lastChance.content || lastText, turns, toolCalls: toolCallsUsed, usage };
+    const endStatus = budgetHit ? "tool_budget" : "max_turns";
+    emit("session.end", { status: endStatus, turns, toolCalls: toolCallsUsed }, turns);
+    return {
+      status: endStatus,
+      text: lastChance.content || lastText || "（未能在限定轮次内得出结论）",
+      turns,
+      toolCalls: toolCallsUsed,
+      usage,
+    };
   } catch (err) {
     const message = describeError(err);
     emit("error", { message }, turns);
