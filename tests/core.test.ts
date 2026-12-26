@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { OpenAICompatibleClient, Scope, ScriptedLLM, Session, ToolRegistry, fetchUrlTool, runAgent, runAgentLoop, say, webTools } from "../src";
+import {
+  OpenAICompatibleClient,
+  PageCache,
+  Scope,
+  ScriptedLLM,
+  Session,
+  ToolRegistry,
+  createFetchUrlTool,
+  createWebReadTool,
+  fetchUrlTool,
+  runAgent,
+  runAgentLoop,
+  say,
+  webTools,
+} from "../src";
 import type { ChatRequest, LLMClient, ToolDefinition } from "../src";
 import { startMockSite, type MockSite } from "../examples/mock-site";
 
@@ -291,6 +305,167 @@ test("web_fetch 默认只回填正文，不再把整页 HTML 塞给模型", asyn
   assert.equal(payload.html, undefined, "默认不应返回 HTML");
   assert.ok((payload.text ?? "").length > 0);
   assert.ok(!/<(div|script|style)\b/i.test(payload.text ?? ""), "正文里不该残留标签");
+});
+
+test("web_fetch 同 URL 复用缓存，web_read 可按 offset 分段读取全文", async () => {
+  const cache = new PageCache();
+  const fetchTool = createFetchUrlTool(cache);
+  const readTool = createWebReadTool(cache);
+  const scope = new Scope({ allowedTools: ["web_fetch", "web_read"] });
+  const ctx = { scope, sessionId: "s", logger: () => {}, fetch: (async () => { throw new Error("unused"); }) as unknown as typeof fetch };
+  let calls = 0;
+  const htmlBody = `<html><body><p>${"甲".repeat(500)}【后半段关键字】</p></body></html>`;
+  const stub = (async (url: string | URL) => {
+    calls += 1;
+    assert.equal(String(url), "https://example.org/long");
+    return new Response(htmlBody, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }) as unknown as typeof fetch;
+
+  const first = await fetchTool.run(
+    { url: "https://example.org/long", maxBytes: 100 },
+    { ...ctx, fetch: stub },
+  );
+  const p1 = JSON.parse(first.content) as {
+    truncated: boolean;
+    nextOffset: number;
+    returnedChars: number;
+    totalChars: number;
+    readHint?: string;
+  };
+  assert.equal(calls, 1);
+  assert.equal(p1.truncated, true);
+  assert.equal(p1.nextOffset, 100);
+  assert.equal(p1.returnedChars, 100);
+  assert.ok(p1.totalChars > 500);
+  assert.match(p1.readHint ?? "", /web_read/);
+
+  // 同 URL 第二次抓取不重新出网，直接返回缓存
+  const second = await fetchTool.run(
+    { url: "https://example.org/long", maxBytes: 200 },
+    { ...ctx, fetch: stub },
+  );
+  const p2 = JSON.parse(second.content) as { cached?: boolean; via: string };
+  assert.equal(calls, 1);
+  assert.equal(p2.cached, true);
+  assert.equal(p2.via, "cache");
+
+  const read = await readTool.run(
+    { url: "https://example.org/long", offset: p1.nextOffset, limit: 5000 },
+    ctx,
+  );
+  const r = JSON.parse(read.content) as { text: string; offset: number; totalChars: number };
+  assert.equal(r.offset, 100);
+  assert.ok(r.text.includes("【后半段关键字】"));
+
+  const miss = await readTool.run({ url: "https://example.org/never" }, ctx);
+  assert.equal(miss.isError, true);
+});
+
+test("web_fetch 失败结果也会缓存，重复调用不再出网", async () => {
+  const oldJina = process.env.LINGMING_DISABLE_JINA;
+  const oldFc = process.env.LINGMING_FIRECRAWL_KEY;
+  process.env.LINGMING_DISABLE_JINA = "1";
+  delete process.env.LINGMING_FIRECRAWL_KEY;
+  try {
+    const cache = new PageCache();
+    const tool = createFetchUrlTool(cache);
+    const scope = new Scope({ allowedTools: ["web_fetch"] });
+    let calls = 0;
+    const stub = (async () => {
+      calls += 1;
+      return new Response("<html><body>人机校验，请完成安全验证</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as unknown as typeof fetch;
+    const ctx = { scope, sessionId: "s", logger: () => {}, fetch: stub };
+    const first = await tool.run({ url: "https://blocked.example/page" }, ctx);
+    const p1 = JSON.parse(first.content) as { blocked?: boolean };
+    assert.equal(p1.blocked, true);
+    assert.equal(calls, 1);
+
+    const second = await tool.run({ url: "https://blocked.example/page" }, ctx);
+    const p2 = JSON.parse(second.content) as { blocked?: boolean; cached?: boolean; hint?: string };
+    assert.equal(calls, 1);
+    assert.equal(p2.blocked, true);
+    assert.equal(p2.cached, true);
+    assert.match(p2.hint ?? "", /不再重复出网/);
+  } finally {
+    if (oldJina === undefined) delete process.env.LINGMING_DISABLE_JINA;
+    else process.env.LINGMING_DISABLE_JINA = oldJina;
+    if (oldFc === undefined) delete process.env.LINGMING_FIRECRAWL_KEY;
+    else process.env.LINGMING_FIRECRAWL_KEY = oldFc;
+  }
+});
+
+test("web_fetch 遇到验证页时自动走 Firecrawl，失败后走 Jina Reader 兜底", async () => {
+  const oldJina = process.env.LINGMING_DISABLE_JINA;
+  const oldFc = process.env.LINGMING_FIRECRAWL_KEY;
+  delete process.env.LINGMING_DISABLE_JINA;
+  process.env.LINGMING_FIRECRAWL_KEY = "fc-test-key";
+  try {
+    const blockedHtml = "<html><body>安全验证，请完成人机校验</body></html>";
+    const scope = new Scope({ allowedTools: ["web_fetch"] });
+    const seenFc: string[] = [];
+    const stubFc = (async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      seenFc.push(u);
+      if (u.includes("api.firecrawl.dev")) {
+        assert.match(String(init?.body ?? ""), /"waitFor":1500/);
+        return new Response(JSON.stringify({ data: { markdown: "# 渲染结果\n关键数据 42" } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(blockedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as unknown as typeof fetch;
+    const fcTool = createFetchUrlTool(new PageCache());
+    const out = await fcTool.run(
+      { url: "https://blocked.example/a" },
+      { scope, sessionId: "s", logger: () => {}, fetch: stubFc },
+    );
+    const parsed = JSON.parse(out.content) as { via?: string; text?: string };
+    assert.equal(parsed.via, "render");
+    assert.match(parsed.text ?? "", /关键数据 42/);
+    assert.deepEqual(seenFc, ["https://blocked.example/a", "https://api.firecrawl.dev/v2/scrape"]);
+
+    delete process.env.LINGMING_FIRECRAWL_KEY;
+    const seenJina: string[] = [];
+    const stubJina = (async (url: string | URL) => {
+      const u = String(url);
+      seenJina.push(u);
+      if (u.startsWith("https://r.jina.ai/")) {
+        return new Response("Jina 提取的正文", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      return new Response(blockedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as unknown as typeof fetch;
+    const jinaTool = createFetchUrlTool(new PageCache());
+    const out2 = await jinaTool.run(
+      { url: "https://blocked.example/b" },
+      { scope, sessionId: "s", logger: () => {}, fetch: stubJina },
+    );
+    const parsed2 = JSON.parse(out2.content) as { via?: string; text?: string };
+    assert.equal(parsed2.via, "jina");
+    assert.match(parsed2.text ?? "", /Jina 提取的正文/);
+    assert.deepEqual(seenJina, ["https://blocked.example/b", "https://r.jina.ai/https://blocked.example/b"]);
+  } finally {
+    if (oldJina === undefined) delete process.env.LINGMING_DISABLE_JINA;
+    else process.env.LINGMING_DISABLE_JINA = oldJina;
+    if (oldFc === undefined) delete process.env.LINGMING_FIRECRAWL_KEY;
+    else process.env.LINGMING_FIRECRAWL_KEY = oldFc;
+  }
 });
 
 test("extract_links 能补全相对路径并跳过 javascript: 伪协议", () => {

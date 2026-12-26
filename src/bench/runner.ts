@@ -344,7 +344,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const llm = new FinalizeLLM(visionLlm, maxTurns);
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
-  const toolset = createToolset([...DEFAULT_TOOL_NAMES], {
+  const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read"], {
     searchEndpoint: pick(env.LINGMING_SEARCH_ENDPOINT),
     searchProvider: normalizeProvider(env.LINGMING_SEARCH_PROVIDER),
     // Tavily key：显式从环境拿（loadDotEnv 已把 .env 里的 LINGMING_TAVILY_KEY 注入 process.env）。

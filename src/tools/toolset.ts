@@ -5,7 +5,15 @@
  * CLI、示例、测试都从这里取，避免三处各写一份白名单。
  */
 import type { ToolDefinition } from "./types";
-import { extractImagesTool, extractLinksTool, fetchUrlTool, readImageTool, saveMarkdownTool } from "./builtin/web";
+import {
+  createFetchUrlTool,
+  createWebReadTool,
+  extractImagesTool,
+  extractLinksTool,
+  readImageTool,
+  saveMarkdownTool,
+} from "./builtin/web";
+import { PageCache } from "./builtin/page-cache";
 import { createWebSearchTool } from "./builtin/websearch";
 import type { SearchProvider } from "./builtin/websearch";
 
@@ -32,10 +40,13 @@ export interface ToolsetOptions {
   searchBaiduCookie?: string;
   /** 便于测试注入 fetch */
   fetchImpl?: typeof fetch;
+  /** 本题级网页缓存；web_fetch 与 web_read 共享 */
+  pageCache?: PageCache;
 }
 
 export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, options: ToolsetOptions = {}): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
+  const pageCache = options.pageCache ?? new PageCache();
   for (const name of names) {
     switch (name) {
       case "web_search":
@@ -51,7 +62,10 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
         );
         break;
       case "web_fetch":
-        tools.push(fetchUrlTool);
+        tools.push(createFetchUrlTool(pageCache));
+        break;
+      case "web_read":
+        tools.push(createWebReadTool(pageCache));
         break;
       case "extract_links":
         tools.push(extractLinksTool);

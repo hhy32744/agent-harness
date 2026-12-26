@@ -10,6 +10,12 @@ import type { ContentPart } from "../../types";
 import { htmlToText } from "./html";
 import { readNumber as num, readString as str, stripTags } from "./params";
 import { analyzeLineChartPng } from "./chart-pixels";
+import {
+  PageCache,
+  type CachedLink,
+  type CachedPage,
+  type CachedSearchForm,
+} from "./page-cache";
 
 const USER_AGENT = "agent-harness/0.1 (+crawler agent)";
 const MAX_BYTES = 512 * 1024;
@@ -181,6 +187,29 @@ function looksBlocked(text: string): boolean {
 }
 
 /** 抓取一个 URL，返回 JSON 字符串（状态码 / 体积 / 正文）。工具名 web_fetch 对应验收清单里的「web-fetch」。 */
+/** 给单次抓取/渲染请求加超时，同时响应外层取消信号。 */
+async function fetchWithTimeout(
+  doFetch: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`请求超过 ${timeoutMs}ms`)), timeoutMs);
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) controller.abort(parentSignal.reason);
+    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  try {
+    return await doFetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
 async function scrapeWithRenderService(
   url: string,
   doFetch: typeof fetch,
@@ -190,18 +219,24 @@ async function scrapeWithRenderService(
   const key = process.env.LINGMING_FIRECRAWL_KEY;
   if (!key) return null;
   try {
-    const resp = await doFetch("https://api.firecrawl.dev/v2/scrape", {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-      body: JSON.stringify({
-        url,
-        formats: ["markdown"],
-        onlyMainContent: opts.onlyMainContent !== false,
-        waitFor: opts.waitFor ?? 0,
-        timeout: 45000,
-      }),
+    const resp = await fetchWithTimeout(
+      doFetch,
+      "https://api.firecrawl.dev/v2/scrape",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+          url,
+          formats: ["markdown"],
+          onlyMainContent: opts.onlyMainContent !== false,
+          // 动态页面常见延迟渲染，默认等待 1.5s；调用方显式指定时覆盖
+          waitFor: opts.waitFor ?? 1500,
+          timeout: 12000,
+        }),
+      },
+      12_000,
       signal,
-    });
+    );
     if (!resp.ok) return null;
     const j = (await resp.json()) as { data?: { markdown?: string }; markdown?: string };
     const md = j?.data?.markdown ?? j?.markdown;
@@ -209,6 +244,53 @@ async function scrapeWithRenderService(
   } catch {
     return null;
   }
+}
+
+/** Jina Reader 作为无 Firecrawl 凭据或 Firecrawl 失败时的最后兜底。 */
+async function scrapeWithJinaReader(
+  url: string,
+  doFetch: typeof fetch,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (process.env.LINGMING_DISABLE_JINA === "1") return null;
+  try {
+    const resp = await fetchWithTimeout(
+      doFetch,
+      `https://r.jina.ai/${url}`,
+      {
+        method: "GET",
+        headers: {
+          "user-agent": USER_AGENT,
+          accept: "text/plain",
+          "x-respond-with": "markdown",
+        },
+      },
+      7_000,
+      signal,
+    );
+    if (!resp.ok) return null;
+    const text = (await resp.text()).trim();
+    if (!text || looksBlocked(text)) return null;
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+/** 外部渲染/阅读通道：Firecrawl 优先，失败后尝试 Jina Reader。 */
+async function scrapeWithFallback(
+  url: string,
+  doFetch: typeof fetch,
+  signal?: AbortSignal,
+  opts: { onlyMainContent?: boolean; waitFor?: number } = {},
+): Promise<{ text: string; via: "render" | "jina" } | null> {
+  const md = await scrapeWithRenderService(url, doFetch, signal, opts);
+  if (md && !(looksBlocked(md) && md.length < 4000)) {
+    return { text: md, via: "render" };
+  }
+  const jina = await scrapeWithJinaReader(url, doFetch, signal);
+  if (jina) return { text: jina, via: "jina" };
+  return null;
 }
 
 /** 从 Markdown 包裹（```json ... ```）里抠出第一个 JSON 值 */
@@ -360,284 +442,458 @@ function sinaWeiboAdapter(html: string, pageUrl: URL): Record<string, unknown> |
   return null;
 }
 
-export const fetchUrlTool: ToolDefinition = {
-  name: "web_fetch",
-  // 单独放宽抓取超时（默认 15s → 30s）：预检题要抓 rfc-editor.org，手机热点等
-  // 高延迟网络下 15s 常常不够，导致预检整题超时。正式题限时 180s，30s 抓取完全可承受。
-  timeoutMs: 30_000,
-  description:
-    "抓取一个 http/https 页面，默认返回**正文纯文本**（去掉脚本/样式/导航），JSON：{url,status,contentType,bytes,chars,truncated,text}。" +
-    "需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
-    "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
-  parameters: {
-    type: "object",
-    properties: {
-      url: { type: "string", description: "绝对 URL，例如 https://example.com/" },
-      maxBytes: {
-        type: "number",
-        description: "回填给模型的最大长度：text 模式按字符计（默认 12000，上限 80000），raw 模式按字节计（默认 524288）",
-      },
-      raw: { type: "boolean", description: "true 时返回原始 HTML，默认 false 返回正文纯文本" },
-      render: {
-        type: "boolean",
-        description:
-          "true 时改用无头浏览器渲染页面并返回 Markdown（适合需要 JS 渲染的页面，或直接抓取失败/被拦截的站点）",
-      },
-    },
-    required: ["url"],
-    additionalProperties: false,
-  },
-  async run(input, ctx) {
-    const rawUrl = str(input, "url");
-    const verdict = ctx.scope.canFetchUrl(rawUrl);
-    if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
+function pageResponse(
+  page: CachedPage,
+  opts: {
+    maxTextChars?: number;
+    raw?: boolean;
+    maxRawBytes?: number;
+    cached?: boolean;
+  } = {},
+): Record<string, unknown> {
+  const raw = opts.raw === true && typeof page.rawHtml === "string";
+  if (raw) {
+    const limit = Math.min(opts.maxRawBytes ?? MAX_BYTES, MAX_BYTES);
+    const clipped = page.rawHtml!.length > limit;
+    return {
+      url: page.finalUrl,
+      status: page.status,
+      contentType: page.contentType,
+      bytes: page.bytes,
+      truncated: clipped,
+      via: opts.cached ? "cache" : page.via,
+      ...(opts.cached ? { cached: true, hint: "该 URL 本题已抓取过，直接复用缓存，没有重复出网。" } : {}),
+      ...(clipped ? { readHint: `如需后续内容，可调用 web_read(url="${page.finalUrl}", offset=0, limit=6000) 读取正文缓存。` } : {}),
+      html: clipped ? page.rawHtml!.slice(0, limit) : page.rawHtml,
+    };
+  }
+  const limit = Math.min(opts.maxTextChars ?? DEFAULT_TEXT_CHARS, MAX_TEXT_CHARS);
+  const returned = page.text.slice(0, limit);
+  const clipped = returned.length < page.text.length;
+  const nextOffset = clipped ? returned.length : undefined;
+  return {
+    url: page.finalUrl,
+    status: page.status,
+    contentType: page.contentType,
+    bytes: page.bytes,
+    chars: page.totalChars,
+    totalChars: page.totalChars,
+    returnedChars: returned.length,
+    truncated: clipped,
+    via: opts.cached ? "cache" : page.via,
+    ...(opts.cached ? { cached: true, hint: "该 URL 本题已抓取过，直接复用缓存，没有重复出网。" } : {}),
+    ...(clipped
+      ? {
+          nextOffset,
+          readHint: `内容较长，先返回前 ${returned.length} 字符；请用 web_read(url="${page.finalUrl}", offset=${nextOffset}, limit=6000) 继续读取缓存全文，无需重新抓取。`,
+        }
+      : {}),
+    links: page.links,
+    ...(page.searchForms.length ? { searchForms: page.searchForms } : {}),
+    ...(page.statSnippets.length ? { statSnippets: page.statSnippets } : {}),
+    text: returned,
+  };
+}
 
-    const limit = Math.min(num(input, "maxBytes", MAX_BYTES), MAX_BYTES);
-    const started = Date.now();
-    // 必须用上下文里的 fetch：评测环境里它走平台代理，直连会被判「无法验证 HTTPS 连接」
-    const doFetch = ctx.fetch ?? fetch;
-    // YouTube 频道页：返回「按播放量从高到低」的视频列表（直连 YouTube 通常不可达）
-    const ytVideos = await youtubePopularViaInvidious(rawUrl, doFetch, ctx.signal);
-    if (ytVideos) {
-      return {
-        content: JSON.stringify({
-          url: rawUrl,
-          status: 200,
-          via: "youtube-popular",
-          note: "该频道按播放量从高到低排序的视频列表（含标题 viewCount viewCountText）",
-          videos: ytVideos,
-        }),
-        isError: false,
+function markdownResponse(
+  rawUrl: string,
+  finalUrl: string,
+  text: string,
+  via: string,
+  maxTextChars: number,
+): { payload: Record<string, unknown>; page: CachedPage } {
+  const charLimit = Math.min(maxTextChars, MAX_TEXT_CHARS);
+  const statSnippets = extractStatSnippets(text);
+  const links = compactMdLinks(text);
+  const page: CachedPage = {
+    requestedUrl: rawUrl,
+    finalUrl,
+    status: 200,
+    contentType: "text/markdown",
+    bytes: Buffer.byteLength(text, "utf8"),
+    text,
+    totalChars: text.length,
+    links: links.map((l) => ({ text: l.text, url: l.url })),
+    searchForms: [],
+    statSnippets,
+    via,
+    fetchedAt: Date.now(),
+  };
+  return { payload: pageResponse(page, { maxTextChars: charLimit }), page };
+}
+
+function looksLikeEmptyShell(html: string, text: string): boolean {
+  if (text.trim().length >= 300) return false;
+  return /<script\b|<div[^>]+id=["'](?:app|root|__next|__nuxt)["']|<noscript\b/i.test(html);
+}
+
+function cachedFailureResponse(cache: PageCache, rawUrl: string): { content: string } | undefined {
+  const hit = cache.lookup(rawUrl);
+  if (!hit || hit.kind !== "failure") return undefined;
+  try {
+    const obj = JSON.parse(hit.content) as Record<string, unknown>;
+    obj.cached = true;
+    obj.hint = `${typeof obj.hint === "string" ? obj.hint : "该 URL 此前抓取失败。"} 本题已尝试过，不再重复出网；请换来源或基于已有信息作答。`;
+    return { content: JSON.stringify(obj) };
+  } catch {
+    return { content: hit.content };
+  }
+}
+
+export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefinition {
+  return {
+    name: "web_fetch",
+    // 单独放宽抓取超时（默认 15s → 30s）：覆盖直接抓取 + 渲染兜底。
+    timeoutMs: 30_000,
+    description:
+      "抓取一个 http/https 页面，默认返回**正文纯文本**（去掉脚本/样式/导航），JSON：{url,status,contentType,bytes,chars,totalChars,truncated,text}。" +
+      "长页面会返回 nextOffset 提示，可用 web_read(offset,limit) 继续读取同一 URL 的缓存全文，无需重新抓取。" +
+      "相同 URL 本题内会复用缓存，不重复出网。需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
+      "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "绝对 URL，例如 https://example.com/" },
+        maxBytes: {
+          type: "number",
+          description: "回填给模型的最大长度：text 模式按字符计（默认 12000，上限 80000），raw 模式按字节计（默认 524288）",
+        },
+        raw: { type: "boolean", description: "true 时返回原始 HTML，默认 false 返回正文纯文本" },
+        render: {
+          type: "boolean",
+          description:
+            "true 时优先用无头浏览器/阅读服务渲染页面并返回 Markdown（适合需要 JS 渲染的页面，或直接抓取失败/被拦截的站点）；渲染失败会继续尝试直连",
+        },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+    async run(input, ctx) {
+      const rawUrl = str(input, "url");
+      const verdict = ctx.scope.canFetchUrl(rawUrl);
+      if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
+
+      const limit = Math.min(num(input, "maxBytes", MAX_BYTES), MAX_BYTES);
+      const started = Date.now();
+      const rawRequested = wantsRaw(input);
+
+      // 本题缓存：同一 URL 不重复出网；长页面可被 web_read 分段读取。
+      const cached = cache.lookup(rawUrl);
+      if (cached?.kind === "page") {
+        const payload = pageResponse(cached.page, {
+          maxTextChars: limit,
+          raw: rawRequested,
+          maxRawBytes: limit,
+          cached: true,
+        });
+        ctx.logger("fetch.cache_hit", { url: cached.page.finalUrl, chars: cached.page.totalChars });
+        return { content: JSON.stringify(payload), isError: false };
+      }
+      if (cached?.kind === "failure") {
+        ctx.logger("fetch.cache_failure", { url: rawUrl });
+        const hit = cachedFailureResponse(cache, rawUrl);
+        if (hit) return { content: hit.content, isError: false };
+      }
+
+      // 必须用上下文里的 fetch：评测环境里它走平台代理，直连会被判「无法验证 HTTPS 连接」
+      const doFetch = ctx.fetch ?? fetch;
+      // YouTube 频道页：返回「按播放量从高到低」的视频列表（直连 YouTube 通常不可达）
+      const ytVideos = await youtubePopularViaInvidious(rawUrl, doFetch, ctx.signal);
+      if (ytVideos) {
+        return {
+          content: JSON.stringify({
+            url: rawUrl,
+            status: 200,
+            via: "youtube-popular",
+            note: "该频道按播放量从高到低排序的视频列表（含标题 viewCount viewCountText）",
+            videos: ytVideos,
+          }),
+          isError: false,
+        };
+      }
+
+      const respondRendered = (result: { text: string; via: "render" | "jina" }): { content: string; isError: false } => {
+        const built = markdownResponse(rawUrl, rawUrl, result.text, result.via, limit);
+        cache.set(rawUrl, built.page);
+        return { content: JSON.stringify(built.payload), isError: false };
       };
-    }
-    if (input.render === true) {
-      const md = await scrapeWithRenderService(rawUrl, doFetch, ctx.signal);
-      if (md) {
-        const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
-        return {
-          content: JSON.stringify({
-            url: rawUrl,
-            status: 200,
-            via: "render",
-            chars: md.length,
-            truncated: md.length > charLimit,
-            links: compactMdLinks(md),
-            text: md.length > charLimit ? md.slice(0, charLimit) : md,
-          }),
-          isError: false,
-        };
+
+      if (input.render === true) {
+        const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, { waitFor: 1500 });
+        if (rendered) return respondRendered(rendered);
+        // 渲染服务不可用时继续走普通抓取
       }
-      // 渲染服务不可用时继续走普通抓取
-    }
-    // 网络层异常（TLS 握手失败 / 连接被重置 / 平台代理对目标站证书核验失败）不能让它
-    // 向上抛 —— 抛出去要么让 agent loop 记成 error，要么让平台判「无法验证 HTTPS 连接」
-    // 整题作废。这里捕获后降级成「抓取失败」提示，模型可改用搜索摘要或换来源。
-    let resp: Response;
-    try {
-      resp = await doFetch(rawUrl, {
-        headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
-        signal: ctx.signal,
-        redirect: "follow",
-      });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message.slice(0, 120) : String(err);
-      // 直连失败（被墙/超时/TLS 失败）时用渲染服务兜底，拿到正文就返回
-      const md = await scrapeWithRenderService(rawUrl, doFetch, ctx.signal);
-      if (md) {
-        const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
-        return {
-          content: JSON.stringify({
-            url: rawUrl,
-            status: 200,
-            via: "render",
-            chars: md.length,
-            truncated: md.length > charLimit,
-            links: compactMdLinks(md),
-            text: md.length > charLimit ? md.slice(0, charLimit) : md,
-          }),
-          isError: false,
-        };
+
+      // 网络层异常/直接抓取失败不能把整题判成无法验证 HTTPS：捕获后降级渲染或返回可读提示。
+      let resp: Response | null = null;
+      let directError = "";
+      try {
+        resp = await fetchWithTimeout(
+          doFetch,
+          rawUrl,
+          {
+            headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
+            redirect: "follow",
+          },
+          10_000,
+          ctx.signal,
+        );
+      } catch (err) {
+        directError = err instanceof Error ? err.message.slice(0, 120) : String(err);
       }
-      return {
-        content: JSON.stringify({
+
+      if (!resp) {
+        const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, { waitFor: 1500 });
+        if (rendered) return respondRendered(rendered);
+        const payload = {
           url: rawUrl,
           status: 0,
           failed: true,
-          hint: `抓取失败（网络/TLS 错误：${reason}）。这个站点可能被平台代理拦截或证书核验失败，请改用搜索摘要或换一个来源，不要反复重试。`,
-        }),
-        isError: false,
-      };
-    }
-
-    // 关键防御：跳转后的主机也必须过白名单，否则 302 就能绕过 scope
-    const finalUrl = new URL(resp.url || rawUrl);
-    const finalVerdict = ctx.scope.canFetchUrl(finalUrl.toString());
-    if (!finalVerdict.allowed) {
-      return { content: `[scope] 重定向到 ${finalUrl.hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
-    }
-
-    const buf = Buffer.from(await resp.arrayBuffer());
-    const contentType = resp.headers.get("content-type") ?? "";
-    // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源（一页 20 万字节 ≈ 5 万 token）
-    if (!wantsRaw(input) && looksLikeHtml(contentType, buf)) {
-      const sina = sinaWeiboAdapter(buf.toString("utf8"), finalUrl);
-      if (sina) {
-        ctx.logger("fetch.sina", { url: finalUrl.toString(), site: sina.site });
-        return {
-          content: JSON.stringify({ url: finalUrl.toString(), status: resp.status, ...sina }),
-          isError: false,
+          hint: `抓取失败（网络/TLS 错误：${directError}）。这个站点可能被平台代理拦截或证书核验失败，请改用搜索摘要或换一个来源，不要反复重试。`,
         };
+        cache.setFailure(rawUrl, JSON.stringify(payload));
+        return { content: JSON.stringify(payload), isError: false };
       }
-      const html = buf.toString("utf8");
-      const text = htmlToText(html);
-      const links = compactLinks(html, finalUrl.toString());
-      const searchForms = extractSearchForms(html, finalUrl.toString());
-      // 拦截页检测：抓到登录墙/验证页、403/429，或源站 5xx 时，都先用渲染服务试一次
-      //（渲染端有正常会话/别的出口，常能绕过 502 和验证页）。
-      const shouldRender = looksBlocked(text) || resp.status === 429 || resp.status === 403 || resp.status >= 500;
-      if (shouldRender) {
-        const md = await scrapeWithRenderService(finalUrl.toString(), doFetch, ctx.signal);
-        if (md) {
-          const statSnippets = extractStatSnippets(md);
-          const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
+
+      // 关键防御：跳转后的主机也必须过白名单，否则 302 就能绕过 scope
+      const finalUrl = new URL(resp.url || rawUrl);
+      const finalVerdict = ctx.scope.canFetchUrl(finalUrl.toString());
+      if (!finalVerdict.allowed) {
+        return { content: `[scope] 重定向到 ${finalUrl.hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
+      }
+
+      const buf = Buffer.from(await resp.arrayBuffer());
+      const contentType = resp.headers.get("content-type") ?? "";
+      const statusLooksBlocked = resp.status === 403 || resp.status === 429 || resp.status >= 500;
+
+      // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源。
+      if (!rawRequested && looksLikeHtml(contentType, buf)) {
+        const sina = sinaWeiboAdapter(buf.toString("utf8"), finalUrl);
+        if (sina) {
+          ctx.logger("fetch.sina", { url: finalUrl.toString(), site: sina.site });
           return {
-            content: JSON.stringify({
-              url: finalUrl.toString(),
-              status: 200,
-              via: "render",
-              chars: md.length,
-              truncated: md.length > charLimit,
-              links: compactMdLinks(md),
-              ...(statSnippets.length ? { statSnippets } : {}),
-              text: md.length > charLimit ? md.slice(0, charLimit) : md,
-            }),
+            content: JSON.stringify({ url: finalUrl.toString(), status: resp.status, ...sina }),
             isError: false,
           };
         }
-        if (!resp.ok) {
-          return {
-            content: JSON.stringify({
+        const html = buf.toString("utf8");
+        const text = htmlToText(html);
+        const links = compactLinks(html, finalUrl.toString());
+        const searchForms = extractSearchForms(html, finalUrl.toString());
+        const shouldRender =
+          looksBlocked(text) ||
+          statusLooksBlocked ||
+          looksLikeEmptyShell(html, text);
+        if (shouldRender) {
+          const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
+          if (rendered) {
+            const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit);
+            cache.set(rawUrl, built.page);
+            return { content: JSON.stringify(built.payload), isError: false };
+          }
+          if (!resp.ok) {
+            const payload = {
               url: finalUrl.toString(),
               status: resp.status,
               statusText: resp.statusText,
               contentType,
               bytes: buf.byteLength,
               hint: `抓取失败（HTTP ${resp.status}），渲染兜底也没有拿到正文。请换一个 URL/来源。`,
-            }),
-            isError: true,
-          };
-        }
-        return {
-          content: JSON.stringify({
+            };
+            cache.setFailure(rawUrl, JSON.stringify(payload));
+            cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+            return { content: JSON.stringify(payload), isError: true };
+          }
+          const payload = {
             url: finalUrl.toString(),
             status: resp.status,
             contentType,
             bytes: buf.byteLength,
             blocked: true,
             hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
-          }),
-          isError: false,
-        };
-      }
-      const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
-      const clipped = text.length > charLimit;
-      ctx.logger("fetch.done", {
-        url: finalUrl.toString(),
-        status: resp.status,
-        bytes: buf.byteLength,
-        chars: text.length,
-        ms: Date.now() - started,
-      });
-      const statSnippets = extractStatSnippets(text);
-      return {
-        content: JSON.stringify({
-          url: finalUrl.toString(),
+          };
+          cache.setFailure(rawUrl, JSON.stringify(payload));
+          cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+          return { content: JSON.stringify(payload), isError: false };
+        }
+        const statSnippets = extractStatSnippets(text);
+        const page: CachedPage = {
+          requestedUrl: rawUrl,
+          finalUrl: finalUrl.toString(),
           status: resp.status,
           contentType,
           bytes: buf.byteLength,
-          chars: text.length,
-          truncated: clipped,
+          text,
+          totalChars: text.length,
+          rawHtml: html,
           links,
-          ...(searchForms.length ? { searchForms } : {}),
-          ...(statSnippets.length ? { statSnippets } : {}),
-          text: clipped ? text.slice(0, charLimit) : text,
-        }),
-        isError: false,
-      };
-    }
-
-    const truncated = buf.byteLength > limit;
-    const body = (truncated ? buf.subarray(0, limit) : buf).toString("utf8");
-
-    // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
-    const statusLooksBlocked = resp.status === 403 || resp.status === 429 || resp.status >= 500;
-    if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
-      const md = await scrapeWithRenderService(finalUrl.toString(), doFetch, ctx.signal);
-      if (md && !(looksBlocked(md) && md.length < 4000)) {
-        const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
+          searchForms,
+          statSnippets,
+          via: "direct",
+          fetchedAt: Date.now(),
+        };
+        cache.set(rawUrl, page);
+        ctx.logger("fetch.done", {
+          url: finalUrl.toString(),
+          status: resp.status,
+          bytes: buf.byteLength,
+          chars: text.length,
+          ms: Date.now() - started,
+        });
         return {
-          content: JSON.stringify({
-            url: finalUrl.toString(),
-            status: 200,
-            via: "render",
-            note: "原页面是登录墙/验证页或异常状态，已改用渲染结果。",
-            chars: md.length,
-            truncated: md.length > charLimit,
-            links: compactMdLinks(md),
-            text: md.length > charLimit ? md.slice(0, charLimit) : md,
-          }),
+          content: JSON.stringify(pageResponse(page, { maxTextChars: limit })),
           isError: false,
         };
       }
-      return {
-        content: JSON.stringify({
+
+      const truncated = buf.byteLength > limit;
+      const body = (truncated ? buf.subarray(0, limit) : buf).toString("utf8");
+
+      // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
+      if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
+        const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
+        if (rendered) {
+          const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit);
+          cache.set(rawUrl, built.page);
+          return { content: JSON.stringify(built.payload), isError: false };
+        }
+        const payload = {
           url: finalUrl.toString(),
           status: resp.status,
           contentType,
           bytes: buf.byteLength,
           blocked: true,
           hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
-        }),
-        isError: false,
-      };
-    }
+        };
+        cache.setFailure(rawUrl, JSON.stringify(payload));
+        cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        return { content: JSON.stringify(payload), isError: false };
+      }
 
-    ctx.logger("fetch.done", {
-      url: finalUrl.toString(),
-      status: resp.status,
-      bytes: buf.byteLength,
-      ms: Date.now() - started,
-    });
+      ctx.logger("fetch.done", {
+        url: finalUrl.toString(),
+        status: resp.status,
+        bytes: buf.byteLength,
+        ms: Date.now() - started,
+      });
 
-    // 失败（4xx/5xx）时只回状态码和简短原因，不回填整页 HTML：
-    // 错误页正文对模型没有价值，还会灌一大坨噪声，拖慢收敛、浪费 token。
-    if (!resp.ok) {
-      return {
-        content: JSON.stringify({
+      // 失败（4xx/5xx）时只回状态码和简短原因，不回填整页 HTML。
+      if (!resp.ok) {
+        const payload = {
           url: finalUrl.toString(),
           status: resp.status,
           statusText: resp.statusText,
           contentType,
           bytes: buf.byteLength,
           hint: `抓取失败（HTTP ${resp.status}）。可尝试换一个 URL，或直接用已搜到的信息作答。`,
-        }),
-        isError: true,
-      };
-    }
+        };
+        cache.setFailure(rawUrl, JSON.stringify(payload));
+        cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        return { content: JSON.stringify(payload), isError: true };
+      }
 
-    return {
-      content: JSON.stringify({
-        url: finalUrl.toString(),
+      // raw=true 且未被拦截：同时缓存一份正文，供后续 web_read / 重复 web_fetch 使用。
+      const rawHtml = buf.toString("utf8");
+      const extracted = looksLikeHtml(contentType, buf) ? htmlToText(rawHtml) : rawHtml;
+      const page: CachedPage = {
+        requestedUrl: rawUrl,
+        finalUrl: finalUrl.toString(),
         status: resp.status,
         contentType,
         bytes: buf.byteLength,
-        truncated,
-        html: body,
-      }),
-      isError: false,
-    };
-  },
-};
+        text: extracted,
+        totalChars: extracted.length,
+        ...(looksLikeHtml(contentType, buf) ? { rawHtml: buf.toString("utf8") } : {}),
+        links: [],
+        searchForms: [],
+        statSnippets: extractStatSnippets(extracted),
+        via: "direct",
+        fetchedAt: Date.now(),
+      };
+      cache.set(rawUrl, page);
+      return {
+        content: JSON.stringify({
+          url: finalUrl.toString(),
+          status: resp.status,
+          contentType,
+          bytes: buf.byteLength,
+          truncated,
+          html: body,
+        }),
+        isError: false,
+      };
+    },
+  };
+}
+
+export const fetchUrlTool: ToolDefinition = createFetchUrlTool();
+
+/** 渐进式披露：读取本题已抓网页的缓存全文，不重新联网。 */
+export function createWebReadTool(cache: PageCache): ToolDefinition {
+  return {
+    name: "web_read",
+    timeoutMs: 5_000,
+    description:
+      "分段读取本题已用 web_fetch 抓过的网页缓存全文，不会重新联网。web_fetch 返回 truncated=true 和 nextOffset 后，用本工具按 offset/limit 继续读后续内容；也可用于翻看被截断的长列表或长文章。",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "此前用 web_fetch 抓过的 URL" },
+        offset: { type: "number", description: "从第几个字符开始读，默认 0" },
+        limit: { type: "number", description: "本次最多返回多少字符，默认 6000，上限 20000" },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+    async run(input) {
+      const url = str(input, "url");
+      const hit = cache.lookup(url);
+      if (!hit || hit.kind !== "page") {
+        return {
+          content: JSON.stringify({
+            url,
+            error: "该 URL 尚未缓存或此前抓取失败，请先 web_fetch(url) 或换来源。",
+          }),
+          isError: true,
+        };
+      }
+      const page = hit.page;
+      const offset = Math.max(0, Math.floor(num(input, "offset", 0)));
+      const limit = Math.min(20_000, Math.max(200, Math.floor(num(input, "limit", 6000))));
+      if (offset >= page.text.length && page.text.length > 0) {
+        return {
+          content: JSON.stringify({
+            url: page.finalUrl,
+            offset,
+            totalChars: page.text.length,
+            text: "",
+            hint: "offset 已超过全文长度。",
+          }),
+          isError: false,
+        };
+      }
+      const text = page.text.slice(offset, offset + limit);
+      const nextOffset = offset + text.length;
+      const more = nextOffset < page.text.length;
+      return {
+        content: JSON.stringify({
+          url: page.finalUrl,
+          via: "cache",
+          offset,
+          limit,
+          totalChars: page.text.length,
+          returnedChars: text.length,
+          truncated: more,
+          ...(more ? { nextOffset, hint: `还有后续内容，可继续 web_read(url="${page.finalUrl}", offset=${nextOffset}, limit=${limit})` } : {}),
+          text,
+          ...(page.links.length ? { links: page.links } : {}),
+          ...(page.statSnippets.length ? { statSnippets: page.statSnippets } : {}),
+        }),
+        isError: false,
+      };
+    },
+  };
+}
 
 /** 长文里抽取含百分比的句子，附在抓取结果里，避免模型在超长正文里漏掉关键统计数字。 */
 function extractStatSnippets(text: string, max = 12): string[] {
