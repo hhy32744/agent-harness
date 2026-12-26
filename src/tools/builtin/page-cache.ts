@@ -27,6 +27,8 @@ export interface CachedPage {
   links: CachedLink[];
   searchForms: CachedSearchForm[];
   statSnippets: string[];
+  tables?: string[];
+  pagination?: CachedLink[];
   via: string;
   fetchedAt: number;
 }

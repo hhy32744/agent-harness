@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
+import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks } from "../src/tools/builtin/html";
 import {
   OpenAICompatibleClient,
   PageCache,
@@ -460,6 +461,74 @@ test("web_fetch 遇到验证页时自动走 Firecrawl，失败后走 Jina Reader
     assert.equal(parsed2.via, "jina");
     assert.match(parsed2.text ?? "", /Jina 提取的正文/);
     assert.deepEqual(seenJina, ["https://blocked.example/b", "https://r.jina.ai/https://blocked.example/b"]);
+  } finally {
+    if (oldJina === undefined) delete process.env.LINGMING_DISABLE_JINA;
+    else process.env.LINGMING_DISABLE_JINA = oldJina;
+    if (oldFc === undefined) delete process.env.LINGMING_FIRECRAWL_KEY;
+    else process.env.LINGMING_FIRECRAWL_KEY = oldFc;
+  }
+});
+
+test("HTML 解码兼容 GBK，并能抽取 Markdown 表格与分页链接", () => {
+  // GBK 编码的“你好，世界”
+  const gbk = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0xa3, 0xac, 0xca, 0xc0, 0xbd, 0xe7]);
+  assert.equal(decodeHtmlBytes(gbk, "text/html; charset=gbk"), "你好，世界");
+  const metaGbk = Buffer.concat([
+    Buffer.from('<html><head><meta charset="gb2312"></head><body>'),
+    Buffer.from([0xd6, 0xd0, 0xce, 0xc4]),
+    Buffer.from("</body></html>"),
+  ]);
+  assert.match(decodeHtmlBytes(metaGbk), /<body>中文<\/body>/);
+
+  const html = `
+    <table>
+      <tr><th>年份</th><th>题目</th><th>作者</th></tr>
+      <tr><td>2024</td><td>测试 | 论文</td><td>张三</td></tr>
+      <tr><td>2023</td><td>另一篇</td><td>李四</td></tr>
+    </table>
+    <table><tr><td>单列</td></tr><tr><td>忽略</td></tr></table>
+    <a rel="next" href="/list?page=2">下一页</a>
+    <a href="/list?page=3">3</a>
+    <a href="/about">关于</a>
+  `;
+  const tables = extractHtmlTables(html);
+  assert.equal(tables.length, 1);
+  assert.match(tables[0]!, /\| 年份 \| 题目 \| 作者 \|/);
+  assert.match(tables[0]!, /测试 \\\| 论文/);
+  const pages = extractPaginationLinks(html, "https://example.org/list?page=1");
+  assert.deepEqual(
+    pages.map((p) => p.url),
+    ["https://example.org/list?page=2", "https://example.org/list?page=3"],
+  );
+});
+
+test("web_fetch 不缓存 5xx 临时失败，后续重试可以恢复", async () => {
+  const oldJina = process.env.LINGMING_DISABLE_JINA;
+  const oldFc = process.env.LINGMING_FIRECRAWL_KEY;
+  process.env.LINGMING_DISABLE_JINA = "1";
+  delete process.env.LINGMING_FIRECRAWL_KEY;
+  try {
+    const cache = new PageCache();
+    const tool = createFetchUrlTool(cache);
+    const scope = new Scope({ allowedTools: ["web_fetch"] });
+    let calls = 0;
+    const stub = (async () => {
+      calls += 1;
+      if (calls === 1) return new Response("server error", { status: 500 });
+      return new Response("<html><body><p>恢复后的正文内容</p></body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as unknown as typeof fetch;
+    const ctx = { scope, sessionId: "s", logger: () => {}, fetch: stub };
+    const first = await tool.run({ url: "https://example.org/flaky" }, ctx);
+    assert.equal(first.isError, true);
+    assert.equal(calls, 1);
+    const second = await tool.run({ url: "https://example.org/flaky" }, ctx);
+    const p = JSON.parse(second.content) as { text?: string; cached?: boolean };
+    assert.equal(calls, 2);
+    assert.equal(p.cached, undefined);
+    assert.match(p.text ?? "", /恢复后的正文内容/);
   } finally {
     if (oldJina === undefined) delete process.env.LINGMING_DISABLE_JINA;
     else process.env.LINGMING_DISABLE_JINA = oldJina;

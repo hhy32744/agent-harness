@@ -7,7 +7,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import type { ToolDefinition } from "../types";
 import type { ContentPart } from "../../types";
-import { htmlToText } from "./html";
+import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks, htmlToText } from "./html";
 import { readNumber as num, readString as str, stripTags } from "./params";
 import { analyzeLineChartPng } from "./chart-pixels";
 import {
@@ -490,6 +490,8 @@ function pageResponse(
       : {}),
     links: page.links,
     ...(page.searchForms.length ? { searchForms: page.searchForms } : {}),
+    ...(page.pagination?.length ? { pagination: page.pagination } : {}),
+    ...(page.tables?.length ? { tables: page.tables } : {}),
     ...(page.statSnippets.length ? { statSnippets: page.statSnippets } : {}),
     text: returned,
   };
@@ -522,6 +524,11 @@ function markdownResponse(
   return { payload: pageResponse(page, { maxTextChars: charLimit }), page };
 }
 
+function cacheableFailureStatus(status: number): boolean {
+  // 403/404/410 等硬失败以及 200 拦截页可以缓存；408/429/5xx 视为临时故障，允许重试。
+  return status === 200 || (status >= 400 && status < 500 && status !== 408 && status !== 429);
+}
+
 function looksLikeEmptyShell(html: string, text: string): boolean {
   if (text.trim().length >= 300) return false;
   return /<script\b|<div[^>]+id=["'](?:app|root|__next|__nuxt)["']|<noscript\b/i.test(html);
@@ -548,6 +555,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
     description:
       "抓取一个 http/https 页面，默认返回**正文纯文本**（去掉脚本/样式/导航），JSON：{url,status,contentType,bytes,chars,totalChars,truncated,text}。" +
       "长页面会返回 nextOffset 提示，可用 web_read(offset,limit) 继续读取同一 URL 的缓存全文，无需重新抓取。" +
+      "同页含数据表格/分页链接时还会附带 tables（Markdown）与 pagination。" +
       "相同 URL 本题内会复用缓存，不重复出网。需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
       "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
     parameters: {
@@ -649,9 +657,9 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           url: rawUrl,
           status: 0,
           failed: true,
-          hint: `抓取失败（网络/TLS 错误：${directError}）。这个站点可能被平台代理拦截或证书核验失败，请改用搜索摘要或换一个来源，不要反复重试。`,
+          hint: `抓取失败（网络/TLS 错误：${directError}）。这个站点可能被平台代理拦截或证书核验失败，请改用搜索摘要或换一个来源；若只是临时超时，可稍后再试一次。`,
         };
-        cache.setFailure(rawUrl, JSON.stringify(payload));
+        // 网络/TLS 错误可能是临时抖动，不写入失败缓存，允许后续重试。
         return { content: JSON.stringify(payload), isError: false };
       }
 
@@ -668,7 +676,8 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
 
       // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源。
       if (!rawRequested && looksLikeHtml(contentType, buf)) {
-        const sina = sinaWeiboAdapter(buf.toString("utf8"), finalUrl);
+        const html = decodeHtmlBytes(buf, contentType);
+        const sina = sinaWeiboAdapter(html, finalUrl);
         if (sina) {
           ctx.logger("fetch.sina", { url: finalUrl.toString(), site: sina.site });
           return {
@@ -676,10 +685,11 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
             isError: false,
           };
         }
-        const html = buf.toString("utf8");
         const text = htmlToText(html);
         const links = compactLinks(html, finalUrl.toString());
         const searchForms = extractSearchForms(html, finalUrl.toString());
+        const pagination = extractPaginationLinks(html, finalUrl.toString());
+        const tables = extractHtmlTables(html, 2, 40);
         const shouldRender =
           looksBlocked(text) ||
           statusLooksBlocked ||
@@ -700,8 +710,10 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
               bytes: buf.byteLength,
               hint: `抓取失败（HTTP ${resp.status}），渲染兜底也没有拿到正文。请换一个 URL/来源。`,
             };
-            cache.setFailure(rawUrl, JSON.stringify(payload));
-            cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+            if (cacheableFailureStatus(resp.status)) {
+              cache.setFailure(rawUrl, JSON.stringify(payload));
+              cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+            }
             return { content: JSON.stringify(payload), isError: true };
           }
           const payload = {
@@ -712,8 +724,10 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
             blocked: true,
             hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
           };
-          cache.setFailure(rawUrl, JSON.stringify(payload));
-          cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+          if (cacheableFailureStatus(resp.status)) {
+            cache.setFailure(rawUrl, JSON.stringify(payload));
+            cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+          }
           return { content: JSON.stringify(payload), isError: false };
         }
         const statSnippets = extractStatSnippets(text);
@@ -729,6 +743,8 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           links,
           searchForms,
           statSnippets,
+          ...(pagination.length ? { pagination } : {}),
+          ...(tables.length ? { tables } : {}),
           via: "direct",
           fetchedAt: Date.now(),
         };
@@ -747,7 +763,8 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       }
 
       const truncated = buf.byteLength > limit;
-      const body = (truncated ? buf.subarray(0, limit) : buf).toString("utf8");
+      const bodyBuf = truncated ? buf.subarray(0, limit) : buf;
+      const body = looksLikeHtml(contentType, buf) ? decodeHtmlBytes(bodyBuf, contentType) : bodyBuf.toString("utf8");
 
       // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
       if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
@@ -765,8 +782,10 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           blocked: true,
           hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
         };
-        cache.setFailure(rawUrl, JSON.stringify(payload));
-        cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        if (cacheableFailureStatus(resp.status)) {
+          cache.setFailure(rawUrl, JSON.stringify(payload));
+          cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        }
         return { content: JSON.stringify(payload), isError: false };
       }
 
@@ -787,13 +806,15 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           bytes: buf.byteLength,
           hint: `抓取失败（HTTP ${resp.status}）。可尝试换一个 URL，或直接用已搜到的信息作答。`,
         };
-        cache.setFailure(rawUrl, JSON.stringify(payload));
-        cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        if (cacheableFailureStatus(resp.status)) {
+          cache.setFailure(rawUrl, JSON.stringify(payload));
+          cache.setFailure(finalUrl.toString(), JSON.stringify(payload));
+        }
         return { content: JSON.stringify(payload), isError: true };
       }
 
       // raw=true 且未被拦截：同时缓存一份正文，供后续 web_read / 重复 web_fetch 使用。
-      const rawHtml = buf.toString("utf8");
+      const rawHtml = decodeHtmlBytes(buf, contentType);
       const extracted = looksLikeHtml(contentType, buf) ? htmlToText(rawHtml) : rawHtml;
       const page: CachedPage = {
         requestedUrl: rawUrl,
@@ -803,7 +824,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         bytes: buf.byteLength,
         text: extracted,
         totalChars: extracted.length,
-        ...(looksLikeHtml(contentType, buf) ? { rawHtml: buf.toString("utf8") } : {}),
+        ...(looksLikeHtml(contentType, buf) ? { rawHtml } : {}),
         links: [],
         searchForms: [],
         statSnippets: extractStatSnippets(extracted),

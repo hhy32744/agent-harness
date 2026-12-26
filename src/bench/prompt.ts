@@ -75,7 +75,7 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     "- 需要整理多行表格或批量清单时，先读 web_listing / web_table 策略卡；严格按题面列名、顺序和格式输出，未查到的字段标注缺失但不要省略整列或改格式。",
     ...(allowFetch
       ? [
-          "- 需要页面正文时可使用 web_fetch；返回里通常带有 `links` 与 `searchForms`，可直接据此选择后续页面或拼站内查询。",
+          "- 需要页面正文时可使用 web_fetch；返回里通常带有 `links`、`pagination` 与 `searchForms`，可直接据此翻页、选择后续页面或拼站内查询；有 `tables` 时优先用其核对表格数据与列名。",
           "- 正文被截断且题面所需的关键数字/结论尚未出现时，可提高 maxBytes 重新抓取同一页面，并查看返回中的统计摘要。",
           "- web_fetch 返回 `truncated=true` 和 `nextOffset` 时，表示全文已缓存在本题内；请用 web_read(url, offset, limit) 继续读后续内容，不要重新抓同一 URL。",
           "- 答案在图片/图表里时，优先找到原图直链再用读图工具；读图结果要与题意、坐标轴或排名对应。",
