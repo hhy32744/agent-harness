@@ -418,6 +418,36 @@ test("web_search：低置信时用核心词补搜一轮，结果被并入", asyn
   assert.match(res.content, /story\.test/, "补搜到的正确页面应并入结果");
 });
 
+test("web_search：queries 数组一次并行多查询并去重合并", async () => {
+  clearSearchCache();
+  const seen: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    const q = new URL(url).searchParams.get("q") ?? "";
+    seen.push(q);
+    const html = q.includes("甲")
+      ? '<div class="g-card res-list og" data-pcurl="https://alpha.test/a"><a class="alink"><h3 class="res-title">甲的结果页</h3><p class="g-main summary">甲 结果 内容</p></a></div>'
+      : '<div class="g-card res-list og" data-pcurl="https://beta.test/b"><a class="alink"><h3 class="res-title">乙的结果页</h3><p class="g-main summary">乙 结果 内容</p></a></div>';
+    return new Response(html, { status: 200 });
+  }) as typeof fetch;
+  const tool = createWebSearchTool({ provider: "so", fetchImpl });
+  const ctx = { scope: new Scope(), sessionId: "t", logger: () => {} };
+  const res = await tool.run({ queries: ["甲 查询", "乙 查询"] }, ctx);
+  const payload = JSON.parse(res.content) as {
+    queries: string[];
+    count: number;
+    results: Array<{ url: string }>;
+  };
+  assert.deepEqual(payload.queries, ["甲 查询", "乙 查询"]);
+  assert.equal(payload.count, 2);
+  assert.ok(payload.results.some((r) => r.url.includes("alpha.test")));
+  assert.ok(payload.results.some((r) => r.url.includes("beta.test")));
+  assert.ok(seen.length >= 2);
+
+  const empty = await tool.run({}, ctx);
+  assert.equal(empty.isError, true);
+  assert.match(empty.content, /query 或 queries/);
+});
+
 // ===== Tavily =====
 
 test("parseTavilyJson 正确抽取结构化结果并过滤非法 URL", () => {

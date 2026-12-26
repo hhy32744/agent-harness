@@ -1632,10 +1632,11 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
    */
   const blockedEngines = new Set<SearchProvider>();
 
-  return {
+  const tool: ToolDefinition = {
     name: "web_search",
     description:
       "用关键词搜索网页，返回 JSON：{query,provider,count,results:[{title,url,snippet}],lowConfidence?}。" +
+      "支持一次传 `queries` 数组（最多 4 个互补检索角度），一次调用并行搜索并去重合并，更适合盘全名单/多要点问题；单个 query 时行为不变。" +
       "默认并行查询多个引擎（中文 baidu/quark/bing，英文 bing），按「标题命中 + 跨引擎共识 + 域名权威」综合排序并去重，同站最多 2 条；" +
       "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮。" +
       "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
@@ -1644,6 +1645,11 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       type: "object",
       properties: {
         query: { type: "string", description: "搜索关键词，2~200 字符。查具体人名/事件梗时保留原名，不要只写姓氏" },
+        queries: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：一次传 2~4 个互补的搜索关键词（如 原名 / 别名 / 站点限定 / 关键时间），并行搜索后合并去重。与 query 可二选一或同时提供",
+        },
         limit: { type: "number", description: "返回条数，默认 5，最大 20" },
         provider: {
           type: "string",
@@ -1662,13 +1668,85 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               : "搜索后端，默认 auto；中文冷门问题用 so（360）或 baidu，英文技术资料用 bing",
         },
       },
-      required: ["query"],
+      required: [],
       additionalProperties: false,
     },
     async run(input, ctx): Promise<ToolResult> {
-      const query = readString(input, "query").slice(0, 200);
+      const rawQueries: string[] = [];
+      if (Array.isArray(input.queries)) {
+        for (const item of input.queries) {
+          if (typeof item === "string" && item.trim()) rawQueries.push(item.trim().slice(0, 200));
+        }
+      }
+      const primary = typeof input.query === "string" ? input.query.trim().slice(0, 200) : "";
+      if (primary) rawQueries.unshift(primary);
+      const queries = [...new Set(rawQueries)].slice(0, 4);
       const limit = clampNumber(readNumber(input, "limit", 5), 1, 20);
       const requested = normalizeProvider(typeof input.provider === "string" ? input.provider : undefined);
+      if (queries.length === 0) {
+        return { content: JSON.stringify({ error: "query 或 queries 至少提供一个搜索词", results: [] }), isError: true };
+      }
+      if (queries.length > 1) {
+        ctx.logger("search.multi", { queries, limit, providers: [requested] });
+        const settled = await Promise.all(
+          queries.map((q) =>
+            Promise.resolve(tool.run({ ...input, query: q, queries: undefined }, ctx)).catch(
+              (err: unknown): ToolResult => ({
+                content: `[search] ${q} 失败：${err instanceof Error ? err.message : String(err)}`,
+                isError: true,
+              }),
+            ),
+          ),
+        );
+        const seen = new Map<string, { title: string; url: string; snippet: string; matched: number }>();
+        const errors: string[] = [];
+        for (let i = 0; i < settled.length; i++) {
+          const r = settled[i]!;
+          if (r.isError) {
+            errors.push(`${queries[i]}: ${r.content.slice(0, 160)}`);
+            continue;
+          }
+          let payload: { results?: Array<{ title?: string; url?: string; snippet?: string; matched?: number }> };
+          try {
+            payload = JSON.parse(r.content) as typeof payload;
+          } catch {
+            errors.push(`${queries[i]}: 结果解析失败`);
+            continue;
+          }
+          for (const hit of payload.results ?? []) {
+            if (!hit.url) continue;
+            const key = normalizeUrlKey(hit.url) ?? hit.url;
+            const old = seen.get(key);
+            const matched = hit.matched ?? 1;
+            if (old) {
+              old.matched += matched;
+              if ((hit.snippet?.length ?? 0) > old.snippet.length) old.snippet = hit.snippet ?? "";
+            } else {
+              seen.set(key, {
+                title: hit.title ?? "",
+                url: hit.url,
+                snippet: hit.snippet ?? "",
+                matched,
+              });
+            }
+          }
+        }
+        const results = [...seen.values()]
+          .sort((a, b) => b.matched - a.matched)
+          .slice(0, limit)
+          .map(({ title, url, snippet }) => ({ title, url, snippet }));
+        return {
+          content: JSON.stringify({
+            queries,
+            provider: requested,
+            count: results.length,
+            results,
+            ...(errors.length ? { tried: errors } : {}),
+          }),
+          isError: results.length === 0 && settled.every((r) => r.isError),
+        };
+      }
+      const query = queries[0]!;
       const fullChain = resolveSearchChain({
         provider: requested === "auto" ? provider : requested,
         query,
@@ -1976,6 +2054,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       return { content: value };
     },
   };
+  return tool;
 }
 
 /** 默认实例：按 query 语种自动选引擎 */
