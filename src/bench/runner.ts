@@ -24,7 +24,7 @@ import { normalizeProvider } from "../tools/builtin/websearch";
 import { weiboSearchTool } from "../tools/builtin/weibo";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
-import { FinalizeLLM } from "./finalize";
+import { DeadlineFinalizeLLM, FinalizeLLM } from "./finalize";
 import { endTask, startTask } from "./memory";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
@@ -475,7 +475,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   /** 最后一条 assistant 的正文，用来判断是否需要补一条有内容的收尾 */
   let lastAssistantContent = "";
 
-  const registry = new TracingRegistry(trace, () => currentTurn);
+  const budgetStart = Date.now();
+  const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
+  // 留出收尾时间：到点后不再启动新工具，并强制模型基于已有信息输出最终答案，
+  // 避免在硬超时瞬间被中断而只能提交「任务超时」。
+  const finalizeReserveMs = Math.min(35_000, Math.max(200, Math.floor(budgetMs * 0.22)));
+  const finalizeAtMs = budgetStart + Math.max(0, budgetMs - finalizeReserveMs);
+
+  const registry = new TracingRegistry(trace, () => currentTurn, finalizeAtMs);
   // 旁路只是"多记一笔"，工具表必须真的装进去 —— 漏这一步所有调用都会判未知工具
   registry.register(...tools);
 
@@ -493,14 +500,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     }
   };
 
-  const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), budgetMs);
+  const deadlineLlm = new DeadlineFinalizeLLM(llm, finalizeAtMs);
 
   let result: LoopResult;
   try {
     result = await runAgentLoop({
-      llm,
+      llm: deadlineLlm,
       visionLlm: visionClient,
       // 工具内部（read_image 等）用未经 FinalizeLLM 包装的原始客户端，避免读图调用消耗主循环收尾计数
       toolLlm: baseLlm,
@@ -589,12 +596,33 @@ class TracingRegistry extends ToolRegistry {
   constructor(
     private readonly trace: TraceWriter,
     private readonly getTurn: () => number,
+    private readonly deadlineAt?: number,
   ) {
     super();
   }
 
   override async invoke(call: ToolCall, ctx: ToolContext): Promise<ToolMessage> {
     this.usedTools.add(call.name);
+    if (this.deadlineAt && Date.now() >= this.deadlineAt) {
+      const content = JSON.stringify({
+        skipped: true,
+        hint: "时间预算即将耗尽，工具已停用。请立即基于已经获得的信息输出最终答案，不要再调用工具。",
+      });
+      this.trace.tool({
+        name: call.name,
+        arguments: traceArguments(call),
+        result: content,
+        turn: this.getTurn() || 1,
+        endTime: Date.now(),
+      });
+      return {
+        role: "tool",
+        toolCallId: call.id,
+        name: call.name,
+        content,
+        isError: true,
+      };
+    }
     const started = Date.now();
     const message = await super.invoke(call, ctx);
     // 被 deny 跳过、没出网的调用（如抓知乎）不写 trace：平台会核验 trace 里每次出站

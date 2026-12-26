@@ -1959,6 +1959,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         payload.note =
           `结果与关键词匹配度只有 ${Math.round(coverage * 100)}%，可能不是你要找的。` +
           "建议换更具体的关键词（保留完整人名/机构名），或指定 provider=baidu 再试一次；" +
+          (ALLOW_FIRECRAWL_PROVIDER ? "仍不相关时可用 provider=firecrawl 扩大召回；" : "") +
           "拿到结果后务必用 web_fetch 打开原文核对，不要仅凭标题下结论。";
       }
       ctx.logger("search.done", {

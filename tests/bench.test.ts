@@ -24,7 +24,7 @@ import { buildBenchSystemPrompt } from "../src/bench/prompt";
 import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, isHostDenied } from "../src/bench/tools";
 import { confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
-import { FinalizeLLM } from "../src/bench/finalize";
+import { DeadlineFinalizeLLM, FinalizeLLM, TIME_FINALIZE_INSTRUCTION } from "../src/bench/finalize";
 import { cosine, tokenize } from "../src/bench/memory";
 import { getPlaybook, listPlaybooks } from "../src/bench/playbooks";
 import type { AssistantMessage, Message } from "../src/types";
@@ -534,6 +534,72 @@ test("runBench：循环停在 tool 记录时，轨迹会补一条 assistant 收�
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test("runBench：临近硬超时时跳过新工具并强制收尾作答", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-deadline-"));
+  try {
+    let n = 0;
+    const seenSystem: string[] = [];
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      task: "模拟长任务",
+      cwd,
+      timeoutMs: 1000,
+      llm: {
+        name: "slow-scripted",
+        chat: async (req) => {
+          n += 1;
+          const last = req.messages.filter((m) => m.role === "system").at(-1);
+          if (last && typeof last.content === "string") seenSystem.push(last.content);
+          if (n === 1) {
+            return {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: "c1", name: "list_files", args: {} }],
+            };
+          }
+          if (n === 2) {
+            await new Promise((r) => setTimeout(r, 850));
+            return {
+              role: "assistant",
+              content: "",
+              toolCalls: [{ id: "c2", name: "list_files", args: {} }],
+            };
+          }
+          return { role: "assistant", content: "已基于已有信息收敛作答", toolCalls: [] };
+        },
+      },
+      log: () => {},
+    });
+
+    assert.equal(result.answer, "已基于已有信息收敛作答");
+    assert.equal(result.meta.status, "completed");
+    assert.ok(seenSystem.some((s) => s.includes("时间预算即将耗尽")));
+    const rows = readFileSync(result.trace, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rows[rows.length - 1].role, "assistant");
+    assert.ok(String(rows[rows.length - 1].content).includes("已基于已有信息收敛作答"));
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("DeadlineFinalizeLLM：超过软截止时间后直接进入收尾，不消耗轮次计数", async () => {
+  const seen: string[] = [];
+  const base = {
+    name: "fake",
+    chat: async (req: { messages: Message[] }) => {
+      const last = req.messages.at(-1);
+      seen.push(typeof last?.content === "string" ? last.content : "");
+      return { role: "assistant" as const, content: "收尾答案", toolCalls: [] };
+    },
+  };
+  const inner = new FinalizeLLM(base, 12);
+  const llm = new DeadlineFinalizeLLM(inner, 100, () => 200);
+  const reply = await llm.chat({ messages: [{ role: "user", content: "问题" }], tools: [] });
+  assert.equal(reply.content, "收尾答案");
+  assert.ok(seen.some((s) => s.includes(TIME_FINALIZE_INSTRUCTION.slice(0, 12))));
 });
 
 test("runBench：无模型名时回退 default，附件链接不出现在轨迹里", async () => {

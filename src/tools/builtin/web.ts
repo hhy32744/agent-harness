@@ -29,6 +29,7 @@ const MAX_TEXT_CHARS = 80_000;
 const BLOCK_MARKERS = [
   "安全验证",
   "人机验证",
+  "人机校验",
   "滑动验证",
   "验证码",
   "请登录",
@@ -533,7 +534,7 @@ export const fetchUrlTool: ToolDefinition = {
             contentType,
             bytes: buf.byteLength,
             blocked: true,
-            hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要，或换一个来源，不要反复抓这个站。",
+            hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
           }),
           isError: false,
         };
@@ -567,6 +568,39 @@ export const fetchUrlTool: ToolDefinition = {
 
     const truncated = buf.byteLength > limit;
     const body = (truncated ? buf.subarray(0, limit) : buf).toString("utf8");
+
+    // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
+    const statusLooksBlocked = resp.status === 403 || resp.status === 429 || resp.status >= 500;
+    if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
+      const md = await scrapeWithRenderService(finalUrl.toString(), doFetch, ctx.signal);
+      if (md && !(looksBlocked(md) && md.length < 4000)) {
+        const charLimit = Math.min(num(input, "maxBytes", DEFAULT_TEXT_CHARS), MAX_TEXT_CHARS);
+        return {
+          content: JSON.stringify({
+            url: finalUrl.toString(),
+            status: 200,
+            via: "render",
+            note: "原页面是登录墙/验证页或异常状态，已改用渲染结果。",
+            chars: md.length,
+            truncated: md.length > charLimit,
+            links: compactMdLinks(md),
+            text: md.length > charLimit ? md.slice(0, charLimit) : md,
+          }),
+          isError: false,
+        };
+      }
+      return {
+        content: JSON.stringify({
+          url: finalUrl.toString(),
+          status: resp.status,
+          contentType,
+          bytes: buf.byteLength,
+          blocked: true,
+          hint: "该页面返回了登录墙/安全验证/拦截页，正文拿不到。请改用搜索摘要、站内搜索入口或换一个来源，不要反复抓这个站；搜索工具若提供 firecrawl 后端，可指定 provider 扩大召回。",
+        }),
+        isError: false,
+      };
+    }
 
     ctx.logger("fetch.done", {
       url: finalUrl.toString(),

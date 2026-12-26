@@ -24,6 +24,11 @@ export interface FinalizeOptions {
   maxRetries?: number;
 }
 
+export const TIME_FINALIZE_INSTRUCTION =
+  "时间预算即将耗尽。现在停止所有检索和抓取，不要再调用任何工具；" +
+  "直接基于你已经获得的信息回答最初的问题：第一行给结论，严格按题目要求的格式输出（例如表格列名与顺序）。" +
+  "如果某个字段没查到，给出最接近、最相关的信息并注明不确定，绝不允许返回空答复或只写“无法确定”。";
+
 const DEFAULT_INSTRUCTION =
   "轮次预算即将用尽。现在停止检索和抓取，不要再调用任何工具；" +
   "直接用你已经掌握的信息回答最初的问题：先给结论，再给必要的依据与不确定之处。" +
@@ -80,8 +85,15 @@ export class FinalizeLLM implements LLMClient {
   async chat(req: ChatRequest): Promise<AssistantMessage> {
     this.calls += 1;
     if (this.calls < this.finalizeAt) return this.inner.chat(req);
+    return this.finalize(req, this.opts.instruction ?? DEFAULT_INSTRUCTION);
+  }
 
-    const instruction = this.opts.instruction ?? DEFAULT_INSTRUCTION;
+  /** 时间预算耗尽时强制收尾，不受轮次计数影响。 */
+  async finalizeNow(req: ChatRequest, instruction: string = TIME_FINALIZE_INSTRUCTION): Promise<AssistantMessage> {
+    return this.finalize(req, instruction);
+  }
+
+  private async finalize(req: ChatRequest, instruction: string): Promise<AssistantMessage> {
     const base: Message[] = [...req.messages, { role: "system", content: instruction }];
     const maxRetries = this.opts.maxRetries ?? 2;
 
@@ -127,6 +139,26 @@ export class FinalizeLLM implements LLMClient {
       return { ...reply, content: "（未能在限定轮次内得出结论）" };
     }
     return reply;
+  }
+}
+
+/** 到软截止时间后不再请求常规检索轮次，直接强制收尾。 */
+export class DeadlineFinalizeLLM implements LLMClient {
+  readonly name: string;
+
+  constructor(
+    private readonly inner: FinalizeLLM,
+    private readonly deadlineAt: number,
+    private readonly now: () => number = () => Date.now(),
+  ) {
+    this.name = inner.name;
+  }
+
+  async chat(req: ChatRequest): Promise<AssistantMessage> {
+    if (this.now() >= this.deadlineAt) {
+      return this.inner.finalizeNow(req, TIME_FINALIZE_INSTRUCTION);
+    }
+    return this.inner.chat(req);
   }
 }
 

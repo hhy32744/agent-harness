@@ -411,7 +411,7 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
   const playbookTool: ToolDefinition = {
     name: "playbook",
     description:
-      "按需读取通用的检索策略卡（渐进式披露）。不传 topic 时只返回策略目录；确定需要某类策略后再传对应 id 读取步骤。简单直接的问题无需调用。",
+      "按需读取通用检索策略卡（渐进式披露）。遇到复杂任务（列表/分页/区间统计、表格整理、官网公告、社交平台、问答论坛、论文、视频频道、图表）时，先传入对应 topic 读取步骤再开始检索；不确定 topic 时省略参数查看目录。简单直接的问题无需调用。",
     parameters: {
       type: "object",
       properties: {
