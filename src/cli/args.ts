@@ -323,12 +323,12 @@ export function parseArgv(argv: readonly string[]): Command {
           if (!question) {
             throw new UsageError(
               "memory mark-wrong 需要题目文本",
-              '例如 lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "别被薄肌教父带偏，首倡者是孙浩然"',
+              '例如 lingming memory mark-wrong --question "某条说法 最早提出者" --lesson "核实首倡者，不要被传播者带偏"',
             );
           }
           const lesson = str(flags, "lesson") ?? "";
           if (!lesson) {
-            throw new UsageError("memory mark-wrong 需要 --lesson 经验文本", '例如 --lesson "首倡者是孙浩然（大一学生），不是邵艾伦"');
+            throw new UsageError("memory mark-wrong 需要 --lesson 经验文本", '例如 --lesson "作者是某机构研究人员，不是同名博主"');
           }
           operation = { action: "mark-wrong", question, lesson };
           break;
@@ -337,7 +337,7 @@ export function parseArgv(argv: readonly string[]): Command {
         case "correct": {
           const question = str(flags, "question") ?? rest.slice(1).join(" ").trim();
           if (!question) {
-            throw new UsageError("memory mark-correct 需要题目文本", '例如 lingming memory mark-correct --question "喝大水 练薄肌 睡大觉 最早提出者"');
+            throw new UsageError("memory mark-correct 需要题目文本", '例如 lingming memory mark-correct --question "某条说法 最早提出者"');
           }
           operation = { action: "mark-correct", question };
           break;
@@ -431,7 +431,7 @@ memory 专用参数（维护跨轮错题经验）：
   lingming remote 4090 --prompt "查看 GPU 状态并汇总"
   lingming --allow-host example.com --preset builtin:search-only
   lingming memory list                                  # 查看已记录的任务记忆
-  lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "首倡者是孙浩然，不是邵艾伦"
+  lingming memory mark-wrong --question "某条说法 最早提出者" --lesson "核实首倡者，不要被传播者带偏"
 `;
 
 export const MEMORY_HELP_TEXT = `lingming memory —— 查看/维护跨轮任务记忆
@@ -456,6 +456,6 @@ agent 会自动注入一条 [Past task notes] 经验（只注入经验，不注�
 
 示例：
   lingming memory list
-  lingming memory mark-wrong --question "喝大水 练薄肌 睡大觉 最早提出者" --lesson "首倡者是孙浩然（大一学生），不是邵艾伦"
-  lingming memory mark-correct --question "赵泠 回答数"
+  lingming memory mark-wrong --question "某条说法 最早提出者" --lesson "作者是某机构研究人员，不是同名博主"
+  lingming memory mark-correct --question "某用户 公开字段"
 `;

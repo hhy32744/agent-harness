@@ -31,8 +31,7 @@ import { clampNumber, decodeEntities, readNumber, readString, stripInlineTags } 
  *   - 平台会核验 agent 上下文里出现的每一个 URL（不单是 trace 文本）。知乎/微博/豆瓣/
  *     小红书/贴吧这类 UGC 站对平台代理的 TLS 握手失败，只要这些链接进了模型上下文，
  *     模型下一次请求/响应就会把它们带出来，平台核验到 zhihu.com 就判「无法验证 HTTPS
- *     连接」整题作废（v2 第 11 题「王武帝」就是第一次 web_search 后即挂——Tavily 返回了
- *     4 个 zhihu.com 链接，喂进会话后整题作废）。
+ *     连接」整题作废——搜索结果中一旦出现无法核验的域名链接，喂进会话后就可能触发校验失败）。
  *   - 这类站对爬虫只回验证页，agent 本就不该去抓；剥掉 url 既防止它触发核验，又用
  *     「该站不可抓」的信号提醒模型改用摘要作答。
  * 与 tools.ts 的 DEFAULT_FETCH_DENY 保持同一套后缀，但这里独立定义，避免跨模块依赖。
@@ -97,8 +96,8 @@ export const BAIDU_ENDPOINT = "https://www.baidu.com/s";
  *
  * PC 端 www.baidu.com/s 无 cookie 时稳定撞「安全验证」跳转（返回 seccaptcha 验证页），
  * 带 Edge 浏览器 cookie 又因 app-bound 加密（v20，key 绑定进程签名）无法脚本解密，此路不通。
- * 移动端 m.baidu.com 走的是另一套风控，实测不要求 cookie 即返回正常结果
- * （搜「薄肌理论 孙浩然」等冷门词也能命中）。真实地址在结果卡片的 `data-log` JSON 的 `mu` 字段里。
+ * 移动端 m.baidu.com 走的是另一套风控，实测不要求 cookie 即返回正常结果。
+ * 真实地址在结果卡片的 `data-log` JSON 的 `mu` 字段里。
  */
 export const BAIDU_MOBILE_ENDPOINT = "https://m.baidu.com/s";
 /** DuckDuckGo html 轻量版：结构干净，但部分网络环境不可达 */
@@ -714,96 +713,6 @@ export function scoreQuery(query: string): string {
 }
 
 /**
- * 「起源类」query：在问某个说法/口号的「最早提出者 / 起源 / 出处 / 谁提出」。
- *
- * 这类题最容易被搜索摘要带偏：搜索引擎按热度排序，把声量更大的「带火者/冠名者」顶到
- * 前面，把真正的「最早提出者」埋进权威媒体的深度报道里。识别出来后要做定向增强，
- * 否则模型只会在「带火者」的信息里打转、必然答错主体（实测第 5 题「喝大水 练薄肌 睡大觉
- * 最早提出者」就是被「薄肌教父邵艾伦」的高声量带偏，漏掉了真正的首倡者「孙浩然」）。
- */
-const ORIGIN_MARKERS =
-  /(最早|最先|首次|首创|最初|起源|出处|来源|提出者|谁提出|谁最先|谁最早|创始人|发明者|创始人是谁|是谁提出|第一个提出|由谁提出|源自|首倡)/;
-
-export function isOriginQuery(query: string): boolean {
-  return ORIGIN_MARKERS.test(query);
-}
-
-/**
- * 「热梗/流行语」类 query：问一个网络流行说法、热梗、段子的含义或来源。
- *
- * 这类题（如「喝大水 练薄肌 睡大觉」）的最大坑是：搜索引擎按热度排序，把「带火者/
- * 冠名者」顶到最前，真正的首倡者被埋进权威媒体的深度报道。识别出来后在拆词增强里
- * 做更激进的触发——即使题面没有「最早提出者」这类标记词，只要是多词并列口号，也拆词。
- *
- * 借鉴 hanhan2155/crawler-agent（第 2 名）的 cn_meme 场景路由思路，但适配 Tavily 单后端：
- * 不做多引擎切换，而是复用已有的 originMap 拆词增强，把「热梗 → 首倡者」这个方向补上。
- */
-const MEME_MARKERS =
-  /(热梗|玩梗|什么梗|网络流行|网络热词|流行语|网络用语|梗|段子|口头禅|爆火|刷屏|走红|出圈|网络观点|网络说法|三件套|教父|理论|梗图)/;
-
-export function isMemeQuery(query: string): boolean {
-  return MEME_MARKERS.test(query);
-}
-
-/**
- * 按题型粗分类：识别 query 属于哪种检索场景。
- *
- * 返回一个字符串标签，供拆词增强、引擎选择等策略按需分支。
- * 纯规则、零 LLM 开销。当前只区分「热梗/流行语」和「其它」，
- * 因为这是 websearch-bench 里最容易被带偏的一类（首倡者 vs 带火者）。
- */
-export type QueryScene = "meme" | "origin" | "general";
-
-export function classifyQuery(query: string): QueryScene {
-  if (isOriginQuery(query)) return "origin";
-  if (isMemeQuery(query)) return "meme";
-  return "general";
-}
-
-/**
- * 把一条「多词并列」的起源类 query 拆成一个个独立的口号词。
- *
- * 「喝大水 练薄肌 睡大觉」「喝大水、练薄肌、睡大觉」「喝大水/练薄肌/睡大觉」都能拆；
- * 分隔符是空格、顿号、逗号、斜杠、竖线、破折号。拆出来的每个词长度要在 2~8 个汉字之间
- * （太短是无意义单字，太长是整句没被拆开）。
- */
-export function splitOriginWords(query: string): string[] {
-  const cleaned = query.replace(QUESTION_NOISE, "");
-  const parts = cleaned
-    .split(/[\s,，、/|丨\-—–·、]+/)
-    .map((s) => s.trim())
-    .filter((s) => {
-      const bare = s.replace(/["'「」『』（）()]/g, "");
-      const cjk = (bare.match(/[\u3400-\u9fff]/g) ?? []).length;
-      // 只收「以汉字为主的短词」，排除疑问词、英文、以及被拆散的碎片
-      if (!(cjk >= 2 && cjk <= 8) || !/^[\u3400-\u9fff]{2,8}$/.test(bare)) return false;
-      // 排除起源标记词本身（「最早提出者」「出处」「起源」等是题干，不是并列的口号词）
-      if (ORIGIN_MARKERS.test(bare)) return false;
-      return true;
-    });
-  return [...new Set(parts)];
-}
-
-/**
- * 把一个口号词转成对应的「XX 理论」检索词。
- *
- * 「喝大水」→「大水理论」：口号词大多是「动词 + 宾语」（喝·大水 / 练·薄肌 / 睡·大觉），
- * 宾语是后面 2 个汉字，把它提出来拼「理论」。唯一常见变体是「睡大觉」→「大睡理论」
- * （网络定名把「大觉」改成了「大睡」），但 Tavily 语义搜索会把「大觉理论」自动对齐到
- * 「大睡理论」，所以统一取末 2 字 + 理论即可兜住。
- */
-export function toTheoryWord(word: string): string {
-  const core = word.replace(/["'「」『』（）()]/g, "");
-  // 已经是「XX 理论」形式（模型自己拆好了）就直接用，不要重复拼成「理论理论」
-  if (/理论$/.test(core)) return core;
-  const cjk = core.match(/[\u3400-\u9fff]/g) ?? [];
-  if (cjk.length === 0) return core;
-  // 取最后 2 个汉字（宾语），拼「理论」
-  const tail = cjk.slice(-2).join("");
-  return `${tail}理论`;
-}
-
-/**
  * 前 3 条结果覆盖了 query 的多少（0~1）。
  *
  * 为什么不用"词元命中率"：中文没有空格，二元组会把"在网络上""指的是谁"拆成一堆
@@ -1147,11 +1056,6 @@ function reorderSoQuery(query: string): string {
   const other = rest.filter((t) => !/^site:/i.test(t));
   return [...siteOps, ...cn, ...other].join(" ");
 }
-function zhihuVoteNickname(query: string): string | undefined {
-  if (!/(知乎|zhihu)/i.test(query) || !/(最高赞|获赞|高赞|万赞|回答)/.test(query)) return undefined;
-  return query.match(/["“]([^"”]{2,20})["”]/)?.[1];
-}
-
 export function resolveSearchChain(input: {
   provider?: SearchProvider | "auto";
   query: string;
@@ -1182,15 +1086,9 @@ export function resolveSearchChain(input: {
   // API 型后端（Tavily / Firecrawl）—— 省额度，v3 前默认不进链。
   if (!ENABLE_API_SEARCH) return chain;
   const apiBackends: SearchProvider[] = [];
-  // Tavily 无条件优先：召回面最广，普通题靠它单后端独占，省其它后端额度。
+  // 开启 API 搜索时，把已配置凭据的 API 后端作为优先路径；显式 provider 仍可单独指定。
   if (input.apiKey) apiBackends.push("tavily");
-  // Firecrawl 只对「热梗/起源」类题启用（classifyQuery 命中 meme/origin）：
-  // 这类题的首倡者容易被带火者覆盖，Tavily 单后端召回不足，需要 Firecrawl
-  // 补第二路召回；普通题 Firecrawl 不进链，省掉每次 ~2 credits 的额度消耗。
-  if (input.firecrawlKey) {
-    const scene = classifyQuery(input.query);
-    if (scene === "meme" || scene === "origin") apiBackends.push("firecrawl");
-  }
+  if (input.firecrawlKey) apiBackends.push("firecrawl");
   return [...apiBackends, ...chain];
 }
 
@@ -1758,7 +1656,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             ...(ALLOW_FIRECRAWL_PROVIDER ? ["firecrawl"] : []),
           ],
           description: ALLOW_FIRECRAWL_PROVIDER
-            ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing；免费引擎被反爬或查中文社交平台（知乎等）时可用 firecrawl（外部搜索，额度有限，每题最多用 2 次）"
+            ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
             : DISABLE_SO
               ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing"
               : "搜索后端，默认 auto；中文冷门问题用 so（360）或 baidu，英文技术资料用 bing",
@@ -1849,9 +1747,6 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
        */
       const apiBackends = chain.filter((p) => p === "tavily" || p === "firecrawl");
       let outcomes: SearchAttempt[];
-      // 起源类多词并列题的拆词增强结果：{ 「大水理论」: 「孙浩然（大水教父）…」, ... }
-      // 独立于 mergeHits 的覆盖率排序透传给模型，避免真正的首倡者被高声量的「带火者」埋掉。
-      let originEnrich: Record<string, string> | undefined;
       if (apiBackends.length > 0) {
         // 并行打所有 API 后端（Tavily + Firecrawl），互不阻塞，结果统一进 outcomes 合并
         const apiAttempts = await Promise.all(
@@ -1882,78 +1777,6 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             hits: succeeded.reduce((n, s) => n + s.hits.length, 0),
           });
 
-          // 起源类 + 多词并列：对每个口号词分别补搜「XX理论 提出者」。
-          // 原因：题面原词（「喝大水 练薄肌 睡大觉」）搜索引擎只召回养生科普/带火者，
-          // 真正的首倡者只在「大水理论」这个衍生概念下才可被检索到；必须拆词分别搜，
-          // 合在一起搜仍会被声量最大的那个覆盖（实测第 5 题因此漏掉孙浩然）。
-          // 触发条件放宽：除了「最早提出者」这类起源题，热梗/流行语题（如「喝大水 练薄肌
-          // 睡大觉」的含义/来源）即使没有起源标记词，只要是多词并列口号，同样会被带火者
-          // 覆盖，也触发拆词增强。
-          if (isOriginQuery(query) || isMemeQuery(query)) {
-            const words = splitOriginWords(query);
-            if (words.length >= 2) {
-              // 三个角度并行，互相印证：
-              //   1) 逐词「XX理论 提出者」—— 找到每个子概念各自的提出者（候选表左列）；
-              //   2) 整句「口号 提出者」—— 找到把整套口号成套喊出的人（候选表右列）；
-              //   3) 「首词理论 提出者 学历」—— 直接补首倡者的学历字段（题面常问学历）。
-              // 为什么整句角度用原句而不是 scoreQuery：scoreQuery 会把「是谁说的」这类疑问词
-              // 剥掉后仍返回整句口号，等于没换角度；而真正的首倡者只在「大水理论」这个衍生
-              // 概念下才被检索到（孙浩然 = 大水教父），原句搜出来全是养生科普/带火者。
-              const theoryQueries = words.map((w) => `${toTheoryWord(w)} 提出者`);
-              // 首词往往就是整套口号的「原点理论」（「喝大水」→「大水理论」，孙浩然首倡；
-              // 薄肌/大睡是后来衍生的），对首词补搜「提出者 学历」能直接命中题面要的字段。
-              const headTheory = toTheoryWord(words[0]);
-              const eduQuery = `${headTheory} 提出者 学历`;
-              const enrichAttempts = await Promise.all(
-                [...theoryQueries, eduQuery].map((q) =>
-                  attemptProvider({
-                    name: "tavily",
-                    query: q,
-                    limit: 3,
-                    timeoutMs,
-                    fetchImpl,
-                    userAgent,
-                    endpoint,
-                    apiKey,
-                    parse: options.parse,
-                    signal: ctx.signal,
-                  }),
-                ),
-              );
-              const map: Record<string, string> = {};
-              enrichAttempts.forEach((a, idx) => {
-                const key = idx < theoryQueries.length ? theoryQueries[idx] : eduQuery;
-                // Tavily advanced 的 content 已是正文段落：把 answer + 前 2 条正文都收进来，
-                // 相当于内嵌一次「预读正文」，关键主体/学历/数字往往就写在正文段里，
-                // 不必让模型再单独 web_fetch 一轮（省 token、也绕开 HTML 站的证书核验）。
-                const parts: string[] = [];
-                if (a.answer) parts.push(a.answer);
-                for (const h of a.hits.slice(0, 2)) {
-                  const line = h.snippet ? `${h.title}：${h.snippet}` : h.title;
-                  if (line) parts.push(line);
-                }
-                if (parts.length > 0) map[key] = parts.join(" | ").slice(0, 360);
-              });
-              if (Object.keys(map).length > 0) {
-                // 显式注入判定线索：整套并列口号的首倡者，通常就是「第一个并列词对应的理论」
-                // 的提出者（第一个词是口号的原点，后面的词是顺着它衍生的）。这能压住模型
-                // 被「薄肌理论提出者邵艾伦」这类高声量带火者带偏的倾向。
-                map._origin_hint =
-                  `判定线索：整套口号「${words.join(" ")}」的首倡者，通常是最早把这句话成套说出的人，` +
-                  `往往是第一个并列词「${words[0]}」（即「${headTheory}」）的提出者；` +
-                  `其余词（如「${words.slice(1).map(toTheoryWord).join("」「")}」）的提出者若只讲过其中某个词、` +
-                  `没把这套口号成套说出，就不是本题要的「最早提出者」。优先看「${eduQuery}」这条是否直接给出学历/身份。`;
-                originEnrich = map;
-                ctx.logger("search.origin.enrich", {
-                  query,
-                  words,
-                  theories: theoryQueries,
-                  edu: eduQuery,
-                  keys: Object.keys(map),
-                });
-              }
-            }
-          }
         } else {
           // API 后端全失败：对凭据级错误分别熔断（Tavily 401/402/403/429/432，
           // Firecrawl 401/402/403/429），本次运行内不再尝试对应后端
@@ -2116,39 +1939,6 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       // 触发平台「无法验证 HTTPS 连接」。这是 trace 层 sanitizeTraceResult 之外的第二道防线
       // —— trace 只影响落盘，这里影响喂给模型的真实内容。
       const safeResults = merged.map(stripUgcUrl);
-      // 知乎用户「最高赞回答领域」泛查询（如 `"王武帝" 知乎 回答`）只返回零散回答，
-      // 模型很容易被简介标签带偏。额外做一次候选领域探测（"昵称" 零售），只保留
-      // 标题/摘要里确实带该昵称的结果，作为独立字段透传；未命中则该字段不出现。
-      let highestVoteProbe: Record<string, unknown> | undefined;
-      if (chain.includes("firecrawl") && firecrawlKey && !firecrawlBlocked) {
-        const nick = zhihuVoteNickname(query);
-        if (nick && !/零售|超市|法律|法规|金融|医学|心理|历史|军事|足球/.test(query)) {
-          const probeQuery = `"${nick}" 零售`;
-          const pa = await attemptProvider({
-            name: "firecrawl",
-            query: probeQuery,
-            limit: 5,
-            timeoutMs: 15000,
-            fetchImpl,
-            userAgent,
-            endpoint,
-            apiKey,
-            firecrawlKey,
-            parse: options.parse,
-            signal: ctx.signal,
-          });
-          const ph = pa.hits.filter((h) => h.title.includes(nick));
-          if (ph.length > 0) {
-            highestVoteProbe = {
-              query: probeQuery,
-              hint:
-                `候选领域探测命中该用户「${nick}」的回答。若题干问获赞最高的回答领域，` +
-                "就按这些命中回答所属领域作答（例如零售/超市经营→零售业管理），不要被简介里的历史/军事标签带偏。",
-              results: ph.slice(0, 3).map(stripUgcUrl),
-            };
-          }
-        }
-      }
       const payload: Record<string, unknown> = {
         query,
         provider: bestSingle.provider,
@@ -2160,15 +1950,9 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         results: safeResults,
       };
       if (tavilyAnswer) {
-        // answer 里也可能夹带来源链接（知乎题尤其如此），同样剥掉裸 URL
+        // answer 里也可能夹带来源链接，同样剥掉裸 URL
         payload.answer = tavilyAnswer.replace(/https?:\/\/[^\s"'<>)\]]+/g, "[链接]");
       }
-      // 起源类拆词增强：把每个「XX理论」的提出者映射显式透传给模型。
-      // 放在 answer 之外独立字段，因为主搜索的 answer 常被「带火者」主导，会盖住真正的首倡者。
-      if (originEnrich && Object.keys(originEnrich).length > 0) {
-        payload.originMap = originEnrich;
-      }
-      if (highestVoteProbe) payload.highestVoteProbe = highestVoteProbe;
       if (failures.length > 0) payload.tried = failures;
       if (low) {
         payload.lowConfidence = true;
@@ -2177,19 +1961,6 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           "建议换更具体的关键词（保留完整人名/机构名），或指定 provider=baidu 再试一次；" +
           "拿到结果后务必用 web_fetch 打开原文核对，不要仅凭标题下结论。";
       }
-      // 知乎大 V「获赞最高的回答涉及什么领域」类问题：通用查询只会返回零散回答，
-      // 必须做候选领域探测。把下一步探测词直接写进工具返回，模型比系统提示更容易照做。
-      if (/知乎|zhihu/i.test(query) && /(最高赞|获赞|高赞|赞同|回答)/.test(query)) {
-        const nick = query.match(/["“]([^"”]{1,20})["”]/)?.[1];
-        if (nick) {
-          const tip =
-            `提示：查知乎用户「${nick}」获赞最高的回答领域时，不要继续搜“最高赞/万赞/赞同数”（只会返回站内泛问答），` +
-            `也不要只信简介标签。下一条请用 provider:"firecrawl" 搜 "${nick}" 零售 / "${nick}" 零售业管理 / ` +
-            `"${nick}" 超市 管理 / "${nick}" 法律法规 等候选领域词；命中该用户的具体回答，或前几条已集中在某领域，就直接答该领域。`;
-          payload.note = payload.note ? `${payload.note}\n${tip}` : tip;
-        }
-      }
-
       ctx.logger("search.done", {
         query,
         provider: bestSingle.provider,

@@ -15,6 +15,7 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ToolDefinition } from "../tools/types";
+import { getPlaybook, listPlaybooks } from "./playbooks";
 
 export interface Artifact {
   /** 绝对路径 */
@@ -86,7 +87,7 @@ export function capFetchPerHost(
           }),
           // 关键：不写进评测 trace。平台会核验 trace 里的每次出站请求，看到 zhihu 这类
           // 自己核验不了的域名就把整题判「无法验证 HTTPS 连接」。这里根本没出网，
-          // 记进 trace 只会白白触发核验失败（这是知乎题反复作废的真正根因）。
+          // 记进 trace 可能让平台核验不可达域名，导致整题作废。
           suppressTrace: true,
         };
       }
@@ -190,11 +191,7 @@ export const DEFAULT_FETCH_DENY = [
   "segmentfault.com",
   "xueqiu.com",
   // 360 搜索：平台临时代理对其证书链核验失败（m.so.com / www.so.com 都会触发整题作废）。
-  // 搜索工具已禁用 360 后端，这里再拦住模型把 so.com 当网页直接 web_fetch 的路径。
   "so.com",
-  // 南邮计算机学院官网：经平台 MITM 代理直接抓取会间歇性触发「无法验证 HTTPS 连接」
-  // 整题作废；但走外部渲染服务（render:true）可以稳定拿到正文，所以拦直连、放行 render。
-  "cs.njupt.edu.cn",
 ];
 
 /** 主机是否命中禁用后缀（`zhihu.com` 同时匹配 `www.zhihu.com`） */
@@ -411,7 +408,46 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
     },
   };
 
-  return [writeFileTool, readFileTool, listFilesTool, fetchToFileTool];
+  const playbookTool: ToolDefinition = {
+    name: "playbook",
+    description:
+      "按需读取通用的检索策略卡（渐进式披露）。不传 topic 时只返回策略目录；确定需要某类策略后再传对应 id 读取步骤。简单直接的问题无需调用。",
+    parameters: {
+      type: "object",
+      properties: {
+        topic: {
+          type: "string",
+          description: "策略卡 id；省略或传 list 只返回目录",
+        },
+      },
+      additionalProperties: false,
+    },
+    async run(input) {
+      const raw = typeof input.topic === "string" ? input.topic.trim() : "";
+      if (!raw || raw.toLowerCase() === "list") {
+        return { content: JSON.stringify({ topics: listPlaybooks() }) };
+      }
+      const card = getPlaybook(raw);
+      if (!card) {
+        return {
+          content: JSON.stringify({
+            error: `未知策略卡：${raw}`,
+            topics: listPlaybooks(),
+          }),
+          isError: true,
+        };
+      }
+      return {
+        content: JSON.stringify({
+          id: card.id,
+          title: card.title,
+          steps: card.steps,
+        }),
+      };
+    },
+  };
+
+  return [writeFileTool, readFileTool, listFilesTool, fetchToFileTool, playbookTool];
 }
 
 /** URL -> 一个安全的默认文件名；推不出来就用 download.bin */

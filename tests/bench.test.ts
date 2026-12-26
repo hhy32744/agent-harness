@@ -26,7 +26,7 @@ import { confirmModel, pickModelId, probeModel, runBench } from "../src/bench/ru
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import { FinalizeLLM } from "../src/bench/finalize";
 import { cosine, tokenize } from "../src/bench/memory";
-import { classifyQuery, isMemeQuery, isOriginQuery, splitOriginWords } from "../src/tools/builtin/websearch";
+import { getPlaybook, listPlaybooks } from "../src/bench/playbooks";
 import type { AssistantMessage, Message } from "../src/types";
 
 // ---------------------------------------------------------------- 纯函数层
@@ -873,34 +873,33 @@ test("memory：相似口号题能命中（首倡者题 vs 热梗题）", () => {
   assert.ok(cosine(q1, q2) >= 0.12);
 });
 
-// ---------------------------------------------------------------- 题型路由
+// ---------------------------------------------------------------- 渐进式披露
 
-test("classifyQuery：起源标记词 → origin", () => {
-  assert.equal(classifyQuery("喝大水 练薄肌 睡大觉 最早提出者"), "origin");
-  assert.equal(classifyQuery("大水理论 是谁提出的"), "origin");
+test("playbook：目录只暴露主题摘要，按需读取后才返回完整步骤", () => {
+  const topics = listPlaybooks();
+  assert.ok(topics.length >= 4);
+  assert.ok(topics.every((t) => t.id && t.title && t.description));
+  assert.ok(topics.every((t) => !("steps" in t)), "目录阶段不返回详细步骤");
+
+  const card = getPlaybook("web_fact");
+  assert.ok(card);
+  assert.ok(card.steps.length >= 3);
+  assert.equal(getPlaybook("not-a-topic"), undefined);
 });
 
-test("classifyQuery：热梗/流行语 → meme", () => {
-  assert.equal(classifyQuery("喝大水 练薄肌 睡大觉 是什么梗"), "meme");
-  assert.equal(classifyQuery("网络流行语 三件套 含义"), "meme");
-});
+test("playbook 工具：省略 topic 返回目录，传入 topic 返回策略卡", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "bench-playbook-"));
+  const tool = createBenchTools({ cwd }).find((t) => t.name === "playbook");
+  assert.ok(tool, "bench 工具集应注册 playbook");
+  const ctx = { scope: {} as never, sessionId: "s", logger: () => {} };
 
-test("classifyQuery：普通查询 → general", () => {
-  assert.equal(classifyQuery("minimax 2026 上市开支"), "general");
-  assert.equal(classifyQuery("知乎 赵泠 回答数"), "general");
-});
+  const directory = await tool.run({}, ctx);
+  const parsed = JSON.parse(directory.content) as { topics: Array<{ id: string }> };
+  assert.ok(parsed.topics.some((t) => t.id === "web_fact"));
+  assert.ok(parsed.topics.every((t) => !("steps" in t)));
 
-test("isMemeQuery：识别热梗类，不误伤普通题", () => {
-  assert.ok(isMemeQuery("喝大水 练薄肌 睡大觉 是什么梗"));
-  assert.ok(!isMemeQuery("minimax 中期业绩 上市开支"));
-  assert.ok(!isMemeQuery("RFC 编号 骰子"));
-});
-
-test("splitOriginWords：多词并列口号拆词", () => {
-  const words = splitOriginWords("喝大水 练薄肌 睡大觉 最早提出者 学历");
-  assert.ok(words.includes("喝大水"));
-  assert.ok(words.includes("练薄肌"));
-  assert.ok(words.includes("睡大觉"));
-  // 起源标记词「最早提出者」应被过滤
-  assert.ok(!words.some((w) => w.includes("提出者")));
+  const card = await tool.run({ topic: "web_listing" }, ctx);
+  const detail = JSON.parse(card.content) as { id: string; steps: string[] };
+  assert.equal(detail.id, "web_listing");
+  assert.ok(detail.steps.length >= 3);
 });

@@ -669,9 +669,8 @@ export const extractLinksTool: ToolDefinition = {
  */
 export const extractImagesTool: ToolDefinition = {
   name: "extract_images",
-  // 与 web_fetch 一致放宽到 30s：它内部也要抓取页面再解析 <img>，手机热点等高延迟
-  // 网络下 15s 不够，会拿不到图片直链，连带 read_image 无法读图（fast.ai 折线图题、
-  // 微博长图榜单题都栽在这）。
+  // 与 web_fetch 一致放宽到 30s：它内部也要抓取页面再解析 <img>，高延迟网络下 15s
+  // 可能拿不到图片直链，连带 read_image 无法读图。
   timeoutMs: 30_000,
   description:
     "抓取一个网页并提取其中的图片直链，返回 JSON：{count,images:[{url,alt,width,height}]}。" +
@@ -740,7 +739,7 @@ export const extractImagesTool: ToolDefinition = {
 /**
  * 读一张网页图片，把图里的文字/图表内容用视觉模型读出来。
  *
- * 为什么需要：fast.ai 折线图、微博榜单长图这类题的答案只存在于「网页里的一张图」
+ * 为什么需要：图表、榜单长图等题的答案只存在于「网页里的一张图」
  * 的像素里——纯文本 web_fetch 拿到的 HTML 里只有 <img src>，没有图里的数据点/昵称。
  * 模型读不了像素，只能靠常识猜。这个工具把图片下载后转 base64，交给同一个 LLM
  * （走平台代理的 baseLlm）做一次带图 OCR，把图里的文字/数值读出来回填给模型。
@@ -751,7 +750,7 @@ export const extractImagesTool: ToolDefinition = {
  */
 export const readImageTool: ToolDefinition = {
   name: "read_image",
-  // 下载图片 + 一次带图 LLM 请求，默认 15s 工具超时不够（fast.ai 折线图题实测超时）。
+  // 下载图片 + 一次带图 LLM 请求，默认 15s 工具超时可能不够。
   // 放宽到 45s：给视觉模型足够时间读图，又远低于单题 180s 预算。
   timeoutMs: 45_000,
   description:
