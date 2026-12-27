@@ -20,7 +20,7 @@ import { Scope } from "../scope";
 import { Session, type SessionEvent } from "../session";
 import { ToolRegistry } from "../tools/registry";
 import { DEFAULT_TOOL_NAMES, createToolset } from "../tools/toolset";
-import { normalizeProvider } from "../tools/builtin/websearch";
+import { collectTavilyKeys, normalizeProvider } from "../tools/builtin/websearch";
 import { weiboSearchTool } from "../tools/builtin/weibo";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
@@ -347,10 +347,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read", "web_list"], {
     searchEndpoint: pick(env.LINGMING_SEARCH_ENDPOINT),
     searchProvider: normalizeProvider(env.LINGMING_SEARCH_PROVIDER),
-    // Tavily key：显式从环境拿（loadDotEnv 已把 .env 里的 LINGMING_TAVILY_KEY 注入 process.env）。
-    // 一旦有 key，web_search 会优先走 Tavily（API 型、干净 JSON、RSA 证书），绕开 runner 对
-    // HTML 站点的证书核验 bug。
-    searchApiKey: pick(env.LINGMING_TAVILY_KEY),
+    // Tavily key 池：支持 LINGMING_TAVILY_KEY / KEY_2..9 / LINGMING_TAVILY_KEYS；
+    // 某个 key 额度耗尽或凭据失效时，web_search 内部会自动轮换到下一个 key。
+    searchApiKeys: collectTavilyKeys(env),
     // Firecrawl key：同样 API 型后端，与 Tavily 并行合并扩大召回面。
     searchFirecrawlKey: pick(env.LINGMING_FIRECRAWL_KEY),
     // 百度 cookie：无 cookie 时百度稳定撞安全验证，带浏览器 cookie 才能返回中文结果。

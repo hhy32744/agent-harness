@@ -36,6 +36,7 @@ export {
   recencyBonus,
   mergeHits,
   normalizeProvider,
+  collectTavilyKeys,
   resolveSearchChain,
   clearSearchCache,
   SO_ENDPOINT,

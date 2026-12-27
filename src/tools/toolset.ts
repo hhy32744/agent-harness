@@ -35,6 +35,8 @@ export interface ToolsetOptions {
   searchProvider?: SearchProvider | "auto";
   /** Tavily API key；显式传入时优先于环境变量 LINGMING_TAVILY_KEY */
   searchApiKey?: string;
+  /** Tavily API key 池（多 key 额度用尽自动轮换）；显式传入时优先于单个 key 与环境变量 */
+  searchApiKeys?: string[];
   /** Firecrawl API key（`fc-` 前缀）；显式传入时优先于环境变量 LINGMING_FIRECRAWL_KEY */
   searchFirecrawlKey?: string;
   /** 百度 Cookie；显式传入时优先于环境变量 LINGMING_BAIDU_COOKIE */
@@ -56,6 +58,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
             endpoint: options.searchEndpoint,
             provider: options.searchProvider,
             apiKey: options.searchApiKey,
+            apiKeys: options.searchApiKeys,
             firecrawlKey: options.searchFirecrawlKey,
             baiduCookie: options.searchBaiduCookie,
             fetchImpl: options.fetchImpl,

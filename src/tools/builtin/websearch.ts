@@ -153,8 +153,10 @@ export interface WebSearchOptions {
   endpoint?: string;
   /** 指定后端；"auto"（默认）按 query 语种自动选并逐级回退 */
   provider?: SearchProvider | "auto";
-  /** Tavily API key；不传则取 LINGMING_TAVILY_KEY */
+  /** Tavily API key；不传则取环境变量（支持多 key 轮换） */
   apiKey?: string;
+  /** Tavily API key 池；显式传入时优先于环境变量 */
+  apiKeys?: string[];
   /** Firecrawl API key（`fc-` 前缀）；不传则取 LINGMING_FIRECRAWL_KEY */
   firecrawlKey?: string;
   /** 百度 Cookie（`BAIDUID=...; ...`）；不传则取 LINGMING_BAIDU_COOKIE。
@@ -1161,15 +1163,15 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
  * 等 v3 最终版发布、需要用 API 后端补召回时，设环境变量 LINGMING_ENABLE_API_SEARCH=1
  * 或显式 provider=tavily / provider=firecrawl 即可重新启用。
  */
-const ENABLE_API_SEARCH = process.env.LINGMING_ENABLE_API_SEARCH === "1";
+const ENABLE_API_SEARCH = (): boolean => process.env.LINGMING_ENABLE_API_SEARCH === "1";
 // 评测平台临时代理当前对 m.so.com 的证书链核验会失败并整题作废；设此开关后自动链去掉 360，
 // 模型显式指定 provider=so 时也映射到 bing/baidu。
-const DISABLE_SO = process.env.LINGMING_SEARCH_NO_SO === "1";
+const DISABLE_SO = (): boolean => process.env.LINGMING_SEARCH_NO_SO === "1";
 // 评测时允许显式使用 Firecrawl 搜索兜底（只按次少量消耗额度，不进 auto 链）。
-const ALLOW_FIRECRAWL_PROVIDER = process.env.LINGMING_ENABLE_FIRECRAWL_SEARCH === "1";
+const ALLOW_FIRECRAWL_PROVIDER = (): boolean => process.env.LINGMING_ENABLE_FIRECRAWL_SEARCH === "1";
 // 评测平台代理直连 m.so.com 会触发「无法验证 HTTPS 连接」整题作废；
 // 打开此开关后，360 搜索改由 Firecrawl 渲染抓取 HTML 再用原解析器解析（每次 1 credit）。
-const SO_VIA_FIRECRAWL = process.env.LINGMING_SO_VIA_FIRECRAWL === "1";
+const SO_VIA_FIRECRAWL = (): boolean => process.env.LINGMING_SO_VIA_FIRECRAWL === "1";
 /** 360 对关键词顺序敏感：把含中文的词移到前面、英文词放后面（保留引号短语与 site: 操作符）。 */
 function reorderSoQuery(query: string): string {
   const tokens = query.match(/"[^"]*"|\S+/g);
@@ -1182,6 +1184,33 @@ function reorderSoQuery(query: string): string {
   const other = rest.filter((t) => !/^site:/i.test(t));
   return [...siteOps, ...cn, ...other].join(" ");
 }
+/**
+ * 收集 Tavily API key 池：支持 LINGMING_TAVILY_KEY、LINGMING_TAVILY_KEYS（逗号/空格/分号分隔）
+ * 以及 LINGMING_TAVILY_KEY_2..9。显式传入的 key/keys 优先于环境变量（与旧行为一致）。
+ */
+export function collectTavilyKeys(
+  env: NodeJS.ProcessEnv = process.env,
+  explicit?: string | string[],
+): string[] {
+  const out: string[] = [];
+  const add = (value: string | undefined): void => {
+    if (!value) return;
+    for (const part of value.split(/[\s,;]+/)) {
+      const key = part.trim();
+      if (key && !out.includes(key)) out.push(key);
+    }
+  };
+  if (explicit !== undefined) {
+    if (Array.isArray(explicit)) explicit.forEach(add);
+    else add(explicit);
+    return out;
+  }
+  add(env.LINGMING_TAVILY_KEY);
+  add(env.LINGMING_TAVILY_KEYS);
+  for (let i = 2; i <= 9; i++) add(env[`LINGMING_TAVILY_KEY_${i}`]);
+  return out;
+}
+
 export function resolveSearchChain(input: {
   provider?: SearchProvider | "auto";
   query: string;
@@ -1194,7 +1223,7 @@ export function resolveSearchChain(input: {
   // 显式指定单个 provider 仍直接生效（含 tavily/firecrawl），这是唯一能绕过
   // ENABLE_API_SEARCH 关闭状态的入口，用于手动测试或 v3 前临时验证。
   if (provider !== "auto") {
-    if (provider === "so" && DISABLE_SO) return [hasCjk(input.query) ? "baidu" : "bing"];
+    if (provider === "so" && DISABLE_SO()) return [hasCjk(input.query) ? "baidu" : "bing"];
     return [provider];
   }
   // 中文链：百度优先。之前 360 排第一、百度垫底，是因为百度无 cookie 时稳定撞
@@ -1207,14 +1236,16 @@ export function resolveSearchChain(input: {
   // 需要时用 provider=shenma 单独指定。
   // DuckDuckGo 在评测网络里长期不可达（每次都挂到超时），自动链里不再带它；
   // 需要时仍可显式 provider=duckduckgo 指定。
-  const en: SearchProvider[] = SO_VIA_FIRECRAWL ? ["bing"] : ["bing", "so"];
-  const chain = (hasCjk(input.query) ? zh : en).filter((p) => !(DISABLE_SO && p === "so"));
+  const en: SearchProvider[] = SO_VIA_FIRECRAWL() ? ["bing"] : ["bing", "so"];
+  const chain = (hasCjk(input.query) ? zh : en).filter((p) => !(DISABLE_SO() && p === "so"));
   // API 型后端（Tavily / Firecrawl）—— 省额度，v3 前默认不进链。
-  if (!ENABLE_API_SEARCH) return chain;
+  if (!ENABLE_API_SEARCH()) return chain;
   const apiBackends: SearchProvider[] = [];
   // 开启 API 搜索时，把已配置凭据的 API 后端作为优先路径；显式 provider 仍可单独指定。
   if (input.apiKey) apiBackends.push("tavily");
-  if (input.firecrawlKey) apiBackends.push("firecrawl");
+  // Firecrawl 按 credit 计费且当前额度紧张：只有显式打开 LINGMING_ENABLE_FIRECRAWL_SEARCH=1
+  // 才加入自动 API 链（或显式 provider=firecrawl），避免启用 Tavily 时顺带消耗 Firecrawl 额度。
+  if (input.firecrawlKey && ALLOW_FIRECRAWL_PROVIDER()) apiBackends.push("firecrawl");
   return [...apiBackends, ...chain];
 }
 
@@ -1344,13 +1375,13 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
   });
 
   const controller = new AbortController();
-  const effectiveTimeoutMs = SO_VIA_FIRECRAWL && input.name === "so" ? Math.max(input.timeoutMs, 30_000) : input.timeoutMs;
+  const effectiveTimeoutMs = SO_VIA_FIRECRAWL() && input.name === "so" ? Math.max(input.timeoutMs, 30_000) : input.timeoutMs;
   const timer = setTimeout(() => controller.abort(new Error(`搜索超时 ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
   const onOuterAbort = () => controller.abort(input.signal?.reason);
   input.signal?.addEventListener("abort", onOuterAbort, { once: true });
 
   try {
-    if (input.name === "so" && SO_VIA_FIRECRAWL) {
+    if (input.name === "so" && SO_VIA_FIRECRAWL()) {
       if (!input.firecrawlKey) {
         return { provider: "so", hits: [], coverage: 0, ms: Date.now() - started, reason: "缺少 Firecrawl key" };
       }
@@ -1719,7 +1750,11 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
   const endpoint = options.endpoint ?? process.env.LINGMING_SEARCH_ENDPOINT;
   const provider =
     options.provider ?? normalizeProvider(process.env.LINGMING_SEARCH_PROVIDER);
-  const apiKey = options.apiKey ?? process.env.LINGMING_TAVILY_KEY;
+  const tavilyKeys =
+    options.apiKeys !== undefined
+      ? collectTavilyKeys(process.env, options.apiKeys)
+      : collectTavilyKeys(process.env, options.apiKey);
+  const apiKey = tavilyKeys[0];
   const firecrawlKey = options.firecrawlKey ?? process.env.LINGMING_FIRECRAWL_KEY;
   const baiduCookie = options.baiduCookie ?? process.env.LINGMING_BAIDU_COOKIE;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -1742,6 +1777,66 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
    */
   let tavilyBlocked: string | undefined;
   const TAVILY_FATAL = /^HTTP (401|402|403|429|432)\b/;
+  /** 每个 Tavily key 独立熔断；当前 key 额度/凭据失效时自动轮换到下一个 key。 */
+  const blockedTavilyKeyIdx = new Set<number>();
+  let tavilyKeyCursor = 0;
+
+  const runTavilyPool = async (
+    args: { query: string; limit: number; timeoutMs: number; signal?: AbortSignal; logger?: (event: string, detail?: unknown) => void },
+  ): Promise<SearchAttempt> => {
+    if (tavilyKeys.length === 0) {
+      return { provider: "tavily", hits: [], coverage: 0, ms: 0, reason: "缺少 Tavily API key" };
+    }
+    let last: SearchAttempt | undefined;
+    const tried = new Set<number>();
+    while (tried.size < tavilyKeys.length) {
+      let idx = -1;
+      for (let step = 0; step < tavilyKeys.length; step++) {
+        const cand = (tavilyKeyCursor + step) % tavilyKeys.length;
+        if (!tried.has(cand) && !blockedTavilyKeyIdx.has(cand)) {
+          idx = cand;
+          break;
+        }
+      }
+      if (idx < 0) break;
+      tried.add(idx);
+      tavilyKeyCursor = idx;
+      const attempt = await attemptProvider({
+        name: "tavily",
+        query: args.query,
+        limit: args.limit,
+        timeoutMs: args.timeoutMs,
+        fetchImpl,
+        userAgent,
+        endpoint,
+        apiKey: tavilyKeys[idx],
+        firecrawlKey,
+        baiduCookie,
+        parse: options.parse,
+        signal: args.signal,
+      });
+      last = attempt;
+      if (attempt.hits.length > 0) return attempt;
+      if (attempt.reason && TAVILY_FATAL.test(attempt.reason)) {
+        blockedTavilyKeyIdx.add(idx);
+        args.logger?.("search.tavily.key_disabled", {
+          keyIndex: idx,
+          keysTotal: tavilyKeys.length,
+          reason: attempt.reason,
+        });
+        tavilyKeyCursor = (idx + 1) % tavilyKeys.length;
+        continue;
+      }
+      return attempt;
+    }
+    if (blockedTavilyKeyIdx.size >= tavilyKeys.length) {
+      tavilyBlocked =
+        last?.reason && TAVILY_FATAL.test(last.reason)
+          ? `所有 ${tavilyKeys.length} 个 Tavily key 均不可用（最近：${last.reason}）`
+          : `所有 ${tavilyKeys.length} 个 Tavily key 均不可用`;
+    }
+    return last ?? { provider: "tavily", hits: [], coverage: 0, ms: 0, reason: tavilyBlocked ?? "没有可用的 Tavily key" };
+  };
   // Firecrawl 同样按凭据/额度级错误熔断（401/402/403/429），与 Tavily 同套策略
   let firecrawlBlocked: string | undefined;
   const FIRECRAWL_FATAL = /^HTTP (401|402|403|429)\b/;
@@ -1782,16 +1877,16 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           type: "string",
           enum: [
             "auto",
-            ...(DISABLE_SO ? [] : ["so"]),
+            ...(DISABLE_SO() ? [] : ["so"]),
             "bing",
             "baidu",
             "toutiao",
             "duckduckgo",
-            ...(ALLOW_FIRECRAWL_PROVIDER ? ["firecrawl"] : []),
+            ...(ALLOW_FIRECRAWL_PROVIDER() ? ["firecrawl"] : []),
           ],
-          description: ALLOW_FIRECRAWL_PROVIDER
+          description: ALLOW_FIRECRAWL_PROVIDER()
             ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
-            : DISABLE_SO
+            : DISABLE_SO()
               ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing"
               : "搜索后端，默认 auto；中文冷门问题用 so（360）/baidu/toutiao，英文技术资料用 bing",
         },
@@ -1904,7 +1999,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         }
       }
 
-      if (chain.includes("tavily") && !apiKey) {
+      if (chain.includes("tavily") && tavilyKeys.length === 0) {
         return {
           content: "[search] 已选 tavily 后端但缺少 API key：请设置 LINGMING_TAVILY_KEY，或改用 auto / so / bing。",
           isError: true,
@@ -1924,6 +2019,27 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       }
 
       const timeoutMs = options.timeoutMs ?? 6000;
+      /** 统一入口：Tavily 走多 key 轮换，其余后端单次调用。 */
+      const attemptOne = async (name: SearchProvider, q: string, extra: { page?: number } = {}): Promise<SearchAttempt> => {
+        if (name === "tavily") {
+          return runTavilyPool({ query: q, limit, timeoutMs, signal: ctx.signal, logger: ctx.logger });
+        }
+        return attemptProvider({
+          name,
+          query: q,
+          limit,
+          timeoutMs,
+          fetchImpl,
+          userAgent,
+          endpoint,
+          apiKey,
+          firecrawlKey,
+          baiduCookie,
+          parse: options.parse,
+          signal: ctx.signal,
+          ...(extra.page !== undefined ? { page: extra.page } : {}),
+        });
+      };
 
       // 注：曾在这里并行发过「核心词 + 当年份」的时效变体，以及默认翻 360 第二页。
       // 两者都能扩大候选，但整榜实测 85.71% → 71.43% / 57.14%，token 还涨了 40%+：
@@ -1955,24 +2071,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       let outcomes: SearchAttempt[];
       if (apiBackends.length > 0) {
         // 并行打所有 API 后端（Tavily + Firecrawl），互不阻塞，结果统一进 outcomes 合并
-        const apiAttempts = await Promise.all(
-          apiBackends.map((name) =>
-            attemptProvider({
-              name,
-              query,
-              limit,
-              timeoutMs,
-              fetchImpl,
-              userAgent,
-              endpoint,
-              apiKey,
-              firecrawlKey,
-              baiduCookie,
-              parse: options.parse,
-              signal: ctx.signal,
-            }),
-          ),
-        );
+        const apiAttempts = await Promise.all(apiBackends.map((name) => attemptOne(name, query)));
         const succeeded = apiAttempts.filter((a) => a.hits.length > 0);
         if (succeeded.length > 0) {
           // 至少一个 API 后端成功：用 API 结果（已并行合并），不碰 HTML 引擎
@@ -1999,9 +2098,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           // 回退并行打 HTML 引擎
           const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl");
           outcomes = await Promise.all(
-            htmlChain.map((name) =>
-              attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, baiduCookie, parse: options.parse, signal: ctx.signal }),
-            ),
+            htmlChain.map((name) => attemptOne(name, query)),
           );
           ctx.logger("search.api.fallback", {
             query,
@@ -2010,16 +2107,10 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           });
         }
       } else {
-        outcomes = await Promise.all(
-          chain.map((name) =>
-            attemptProvider({ name, query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, baiduCookie, parse: options.parse, signal: ctx.signal }),
-          ),
-        );
+        outcomes = await Promise.all(chain.map((name) => attemptOne(name, query)));
       }
       const deepOutcomes = await Promise.all(
-        pagesToFetch.map((page) =>
-          attemptProvider({ name: "so", query, limit, timeoutMs, fetchImpl, userAgent, endpoint, apiKey, firecrawlKey, parse: options.parse, signal: ctx.signal, page }),
-        ),
+        pagesToFetch.map((page) => attemptOne("so", query, { page })),
       );
 
       let usable = outcomes.filter((o) => o.hits.length > 0);
@@ -2072,24 +2163,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           retryChain.push("toutiao");
         }
         if (retryChain.length > 0) {
-          const retries = await Promise.all(
-            retryChain.map((name) =>
-              attemptProvider({
-                name,
-                query: core,
-                limit,
-                timeoutMs,
-                fetchImpl,
-                userAgent,
-                endpoint,
-                apiKey,
-                firecrawlKey,
-                baiduCookie,
-                parse: options.parse,
-                signal: ctx.signal,
-              }),
-            ),
-          );
+          const retries = await Promise.all(retryChain.map((name) => attemptOne(name, core)));
           // coverage 统一按**原 query** 重算，否则拿核心词算出的高分会让上报的置信度虚高
           const extra = retries
             .filter((r) => r.hits.length > 0)
@@ -2175,7 +2249,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         payload.note =
           `结果与关键词匹配度只有 ${Math.round(coverage * 100)}%，可能不是你要找的。` +
           "建议换更具体的关键词（保留完整人名/机构名），或指定 provider=baidu 再试一次；" +
-          (ALLOW_FIRECRAWL_PROVIDER ? "仍不相关时可用 provider=firecrawl 扩大召回；" : "") +
+          (ALLOW_FIRECRAWL_PROVIDER() ? "仍不相关时可用 provider=firecrawl 扩大召回；" : "") +
           "拿到结果后务必用 web_fetch 打开原文核对，不要仅凭标题下结论。";
       }
       ctx.logger("search.done", {

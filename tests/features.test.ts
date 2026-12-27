@@ -21,6 +21,7 @@ import {
   parseToutiaoHtml,
   createWebSearchTool,
   clearSearchCache,
+  collectTavilyKeys,
   ScriptedLLM,
   ToolRegistry,
   Scope,
@@ -606,4 +607,47 @@ test("Tavily 后端：用注入 fetch 返回 JSON 并解析；重复查询命中
   assert.equal((JSON.parse(r1.content) as { count: number }).count, 1);
   await tool.run({ query: "abc" }, ctx);
   assert.equal(calls, 2); // 注入 fetch 时缓存关闭，所以两次都真的请求
+});
+
+test("collectTavilyKeys 按 KEY、KEYS、KEY_2..9 收集并去重，显式参数优先", () => {
+  const env = {
+    LINGMING_TAVILY_KEY: "k1",
+    LINGMING_TAVILY_KEY_2: "k2",
+    LINGMING_TAVILY_KEY_3: "k1",
+    LINGMING_TAVILY_KEYS: "k3, k4",
+  };
+  assert.deepEqual(collectTavilyKeys(env), ["k1", "k3", "k4", "k2"]);
+  assert.deepEqual(collectTavilyKeys(env, "explicit"), ["explicit"]);
+  assert.deepEqual(collectTavilyKeys(env, ["a", "b", "a"]), ["a", "b"]);
+  assert.deepEqual(collectTavilyKeys(env, []), []);
+});
+
+test("Tavily 多 key 池：首个 key 额度耗尽（432）自动切换下一个 key，并记住熔断", async () => {
+  clearSearchCache();
+  const usedKeys: string[] = [];
+  const tool = createWebSearchTool({
+    provider: "tavily",
+    apiKeys: ["dead-key", "good-key"],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string>)?.authorization ?? "";
+      const key = auth.replace(/^Bearer\s+/i, "");
+      usedKeys.push(key);
+      if (key === "dead-key") {
+        return { ok: false, status: 432, statusText: "Usage Limit", text: async () => "{}" } as unknown as Response;
+      }
+      const payload = JSON.stringify({
+        results: [{ title: "测试结果", url: "https://r.test/a", content: "来自第二个 key 的内容" }],
+      });
+      return { ok: true, status: 200, statusText: "OK", text: async () => payload } as unknown as Response;
+    }) as typeof fetch,
+  });
+  const ctx = { scope: new Scope(), sessionId: "x", logger: () => {} };
+
+  const r1 = await tool.run({ query: "测试查询一" }, ctx);
+  assert.equal((JSON.parse(r1.content) as { count: number }).count, 1);
+  assert.deepEqual(usedKeys, ["dead-key", "good-key"]);
+
+  const r2 = await tool.run({ query: "测试查询二" }, ctx);
+  assert.equal((JSON.parse(r2.content) as { count: number }).count, 1);
+  assert.deepEqual(usedKeys, ["dead-key", "good-key", "good-key"], "已失效的 key 后续不再请求");
 });
