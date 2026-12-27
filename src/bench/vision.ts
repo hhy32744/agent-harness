@@ -269,15 +269,31 @@ export interface OcrResult {
  * 对已加载的图片做 OCR，返回每张图的文字提取结果。
  * 任何一张失败都不影响其它张，也不影响主流程（OCR 只是增强，不是必需）。
  */
+export interface OcrOptions {
+  /** 所有图片共享的总超时，默认 25s（不超过题目剩余预算时由调用方再收紧） */
+  timeoutMs?: number;
+}
+
 export async function ocrImages(
   images: readonly LoadedImage[],
   llm: LLMClient,
+  opts: OcrOptions = {},
 ): Promise<OcrResult[]> {
   const results: OcrResult[] = [];
-  for (const img of images) {
+  const deadlineAt = Date.now() + Math.max(1, opts.timeoutMs ?? 25_000);
+  for (let i = 0; i < images.length; i += 1) {
+    const img = images[i]!;
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      results.push({ index: img.index, text: "", ok: false, reason: "OCR 总超时，已跳过剩余图片" });
+      continue;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("OCR 总超时")), remaining);
     try {
       const reply = await llm.chat({
         tools: [],
+        signal: controller.signal,
         messages: [
           {
             role: "user",
@@ -301,6 +317,8 @@ export async function ocrImages(
         ok: false,
         reason: err instanceof Error ? err.message.slice(0, 120) : String(err),
       });
+    } finally {
+      clearTimeout(timer);
     }
   }
   return results;

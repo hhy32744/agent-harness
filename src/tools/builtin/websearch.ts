@@ -164,6 +164,8 @@ export interface WebSearchOptions {
   baiduCookie?: string;
   /** 便于测试注入；默认用全局 fetch */
   fetchImpl?: typeof fetch;
+  /** 是否启用进程内搜索缓存；显式指定优先，未指定时仅在未注入 fetchImpl 的默认场景开启 */
+  cache?: boolean;
   userAgent?: string;
   /** 自定义解析器：换搜索引擎时只换这一层 */
   parse?: (html: string, limit: number) => SearchHit[];
@@ -1762,8 +1764,8 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
   const minCoverage = options.minCoverage ?? 0.35;
   const mergeOpts: MergeOptions = { perHostLimit: options.perHostLimit, authority: options.authority };
   const deepPages = options.deepPages ?? [];
-  /** 缓存开关：html 后端默认开；测试注入 fetchImpl 时自动关，避免测试间串味 */
-  const useCache = options.fetchImpl === undefined;
+  /** 缓存开关：显式 cache 优先；未指定时，注入 fetchImpl（测试）默认关，生产默认开。 */
+  const useCache = options.cache ?? options.fetchImpl === undefined;
 
   /**
    * Tavily 熔断。
@@ -1923,19 +1925,29 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         );
         const seen = new Map<string, { title: string; url: string; snippet: string; matched: number }>();
         const errors: string[] = [];
+        const answers: Array<{ query: string; answer: string }> = [];
+        const lowConfidenceQueries: string[] = [];
         for (let i = 0; i < settled.length; i++) {
           const r = settled[i]!;
           if (r.isError) {
             errors.push(`${queries[i]}: ${r.content.slice(0, 160)}`);
             continue;
           }
-          let payload: { results?: Array<{ title?: string; url?: string; snippet?: string; matched?: number }> };
+          let payload: {
+            results?: Array<{ title?: string; url?: string; snippet?: string; matched?: number }>;
+            answer?: string;
+            lowConfidence?: boolean;
+          };
           try {
             payload = JSON.parse(r.content) as typeof payload;
           } catch {
             errors.push(`${queries[i]}: 结果解析失败`);
             continue;
           }
+          if (typeof payload.answer === "string" && payload.answer.trim()) {
+            answers.push({ query: queries[i]!, answer: payload.answer.trim() });
+          }
+          if (payload.lowConfidence === true) lowConfidenceQueries.push(queries[i]!);
           for (const hit of payload.results ?? []) {
             if (!hit.url) continue;
             const key = normalizeUrlKey(hit.url) ?? hit.url;
@@ -1958,12 +1970,24 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           .sort((a, b) => b.matched - a.matched)
           .slice(0, limit)
           .map(({ title, url, snippet }) => ({ title, url, snippet }));
+        const mergedAnswer = answers
+          .map((item) => (answers.length > 1 ? `[${item.query}] ${item.answer}` : item.answer))
+          .join("\n")
+          .slice(0, 2400);
         return {
           content: JSON.stringify({
             queries,
             provider: requested,
             count: results.length,
             results,
+            ...(mergedAnswer ? { answer: mergedAnswer } : {}),
+            ...(lowConfidenceQueries.length
+              ? {
+                  lowConfidence: true,
+                  lowConfidenceQueries,
+                  note: `这些查询的摘要匹配度偏低：${lowConfidenceQueries.join("、")}；可换更具体的专名或补充查询，不要仅凭标题下结论。`,
+                }
+              : {}),
             ...(errors.length ? { tried: errors } : {}),
           }),
           isError: results.length === 0 && settled.every((r) => r.isError),
@@ -2149,8 +2173,17 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       // 只在低置信时触发，正常题不会多花一次请求。
       const core = scoreQuery(query).trim();
       if (bestSingle && coverage < minCoverage && core.length >= 2 && core !== query.trim()) {
+        // 低置信重搜只用免费 HTML 引擎：原 query 已经打过 API 后端并拿到低覆盖结果，
+        // 再用核心词重复请求同一批 API 只会多耗额度；没有免费引擎时直接跳过。
         const retryChain = chain
-          .filter((p) => p !== "custom" && !(p === "tavily" && tavilyBlocked))
+          .filter(
+            (p) =>
+              p !== "custom" &&
+              p !== "tavily" &&
+              p !== "firecrawl" &&
+              !blockedEngines.has(p) &&
+              !(p === "so" && SO_VIA_FIRECRAWL()),
+          )
           .slice(0, 2);
         // 低置信的中文查询再补一家头条：只作为补充召回，不进常规融合链，避免正常题候选膨胀。
         if (

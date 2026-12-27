@@ -14,7 +14,7 @@
  */
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { ToolDefinition } from "../tools/types";
+import type { ToolDefinition, ToolResult } from "../tools/types";
 import { getPlaybook, listPlaybooks } from "./playbooks";
 
 export interface Artifact {
@@ -47,72 +47,151 @@ export function capFetchPerHost(
   deny: readonly string[] = DEFAULT_FETCH_DENY,
 ): ToolDefinition {
   const counts = new Map<string, number>();
+
+  const isLoopback = (host: string): boolean =>
+    ["localhost", "127.0.0.1", "::1", "[::1]"].includes(host);
+
+  const normalizedTarget = (raw: string): URL | null => {
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    if (u.protocol === "http:" && !isLoopback(u.hostname.toLowerCase())) {
+      try {
+        return new URL("https://" + raw.slice("http://".length));
+      } catch {
+        return u;
+      }
+    }
+    return u;
+  };
+
+  const fetchCountKey = (raw: string): string => {
+    try {
+      const u = new URL(raw);
+      u.hash = "";
+      return u.toString();
+    } catch {
+      return raw.trim();
+    }
+  };
+
+  const hostDenyHint = (host: string): string =>
+    `${host} 属于不抓取的站点（对平台代理会间歇性返回验证页/证书失败）。请改用搜索结果摘要；若确需打开该站页面，加 render:true 走外部渲染服务。`;
+
+  const searchHostHint = (host: string): string =>
+    `${host} 是搜索引擎结果页，不要用 web_fetch 抓取；请直接调用 web_search 搜索，或基于已有结果作答。`;
+
+  const skipHost = (raw: string, host: string, used: number): ToolResult => ({
+    content: JSON.stringify({
+      url: raw,
+      skipped: true,
+      hint: `本题已抓取 ${host} ${used} 次，不再重复抓取。请用已获得的搜索摘要或其它站点作答。`,
+    }),
+  });
+
   return {
     ...tool,
     async run(input, ctx) {
-      const raw = typeof input.url === "string" ? input.url : "";
-      let host = "";
-      let protocol = "";
-      try {
-        const u = new URL(raw);
-        host = u.hostname.toLowerCase();
-        protocol = u.protocol;
-      } catch {
-        // URL 不合法时交给原工具去报错
-      }
-      // 搜索引擎结果页直接抓只会得到验证码/空壳/导航文字，白耗 15~30 秒预算；
-      // 模型应改用内置 web_search。即使带 render:true 也拦（不需要渲染搜索结果页）。
-      if (host && isHostDenied(host, SEARCH_ENGINE_HOSTS)) {
-        return {
-          content: JSON.stringify({
-            url: raw,
-            skipped: true,
-            hint: `${host} 是搜索引擎结果页，不要用 web_fetch 抓取；请直接调用 web_search 搜索，或基于已有结果作答。`,
-          }),
-          suppressTrace: true,
-        };
-      }
-      // 先查黑名单，再做 http→https 升级：否则模型的 http URL 会绕过黑名单直接出网，
-      // 触发平台「无法验证 HTTPS 连接」整题作废。
-      if (host && isHostDenied(host, deny)) {
-        if (input.render === true) {
-          // 显式 render:true 走外部渲染服务（只连 api.firecrawl.dev），不直接访问目标站
-          return tool.run(input, ctx);
+      const renderRequested = input.render === true;
+      const isBatch = Array.isArray(input.urls);
+      const explicitUrls: string[] = [];
+      if (isBatch) {
+        for (const item of input.urls as unknown[]) {
+          if (typeof item === "string" && item.trim()) explicitUrls.push(item.trim());
         }
-        return {
-          content: JSON.stringify({
-            url: raw,
-            skipped: true,
-            hint: `${host} 属于不抓取的站点（对平台代理会间歇性返回验证页/证书失败）。请改用搜索结果摘要；若确需打开该站页面，加 render:true 走外部渲染服务。`,
-          }),
-          // 关键：不写进评测 trace。平台会核验 trace 里的每次出站请求，看到 zhihu 这类
-          // 自己核验不了的域名就把整题判「无法验证 HTTPS 连接」。这里根本没出网，
-          // 记进 trace 可能让平台核验不可达域名，导致整题作废。
-          suppressTrace: true,
-        };
+      } else if (typeof input.url === "string" && input.url.trim()) {
+        explicitUrls.push(input.url.trim());
       }
-      // http 明文 URL 经平台 MITM 代理无法建立 TLS 隧道，会触发「无法验证 HTTPS 连接」
-      // 整题作废（长安大学 webplus 老系统实测踩坑）。但很多站点 http/https 同源，
-      // 直接拒绝会丢掉答案来源（webplus 的 https 版可访问，答案就在上面）。
-      // 所以这里不改判跳过，而是把 http 自动升级成 https 再交给原工具；回环地址豁免。
-      if (protocol === "http:" && host && !["localhost", "127.0.0.1", "::1", "[::1]"].includes(host)) {
-        const upgraded = "https://" + raw.slice("http://".length);
-        return tool.run({ ...input, url: upgraded }, ctx);
+
+      // 显式入参先过 deny / 搜索引擎结果页：任何一条命中都不允许偷偷带着未知 URL 进批量分支。
+      const blocked: Array<{ url: string; host: string; hint: string }> = [];
+      for (const raw of explicitUrls) {
+        const u = normalizedTarget(raw) ?? (() => {
+          try {
+            return new URL(raw);
+          } catch {
+            return null;
+          }
+        })();
+        if (!u) continue;
+        const host = u.hostname.toLowerCase();
+        if (isHostDenied(host, SEARCH_ENGINE_HOSTS)) {
+          blocked.push({ url: raw, host, hint: searchHostHint(host) });
+        } else if (isHostDenied(host, deny) && !renderRequested) {
+          blocked.push({ url: raw, host, hint: hostDenyHint(host) });
+        }
       }
-      if (host) {
-        const used = counts.get(host) ?? 0;
-        if (used >= maxPerHost) {
+      if (blocked.length > 0) {
+        if (isBatch) {
           return {
             content: JSON.stringify({
-              url: raw,
               skipped: true,
-              hint: `本题已抓取 ${host} ${used} 次，不再重复抓取。请用已获得的搜索摘要或其它站点作答。`,
+              blocked: blocked.map(({ url, host, hint }) => ({ url, host, hint })),
+              hint:
+                "批量抓取中有站点被禁止直接抓取，本次整批未出网。请从 urls 中移除这些地址后再调用；需要外部渲染的站点单独传 render:true。",
             }),
+            suppressTrace: true,
           };
         }
-        counts.set(host, used + 1);
+        return {
+          content: JSON.stringify({ url: explicitUrls[0] ?? "", skipped: true, hint: blocked[0]!.hint }),
+          suppressTrace: true,
+        };
       }
-      return tool.run(input, ctx);
+
+      // 单 URL 调用在入口先记账，兼容内部只发一次请求的工具；
+      // 真正的出网统一走 guardedFetch，再对批量/翻页等内部请求逐次记账。
+      let skipTargetKey: string | undefined;
+      if (!isBatch && explicitUrls.length === 1) {
+        const raw = explicitUrls[0]!;
+        const parsed = normalizedTarget(raw);
+        if (parsed) {
+          const host = parsed.hostname.toLowerCase();
+          const used = counts.get(host) ?? 0;
+          if (used >= maxPerHost) return skipHost(raw, host, used);
+          counts.set(host, used + 1);
+          skipTargetKey = fetchCountKey(parsed.toString());
+        }
+      }
+
+      const baseFetch = ctx.fetch ?? fetch;
+      const guardedFetch = (async (inputFetch: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const rawTarget =
+          typeof inputFetch === "string"
+            ? inputFetch
+            : inputFetch instanceof URL
+              ? inputFetch.href
+              : inputFetch.url;
+        const parsed = normalizedTarget(rawTarget);
+        if (!parsed) return baseFetch(inputFetch, init);
+        const host = parsed.hostname.toLowerCase();
+        // 无论是否来自批量/翻页/后续尝试，直接出网都不允许命中 deny 或搜索引擎结果页。
+        if (isHostDenied(host, SEARCH_ENGINE_HOSTS)) {
+          throw new Error(`[scope] ${searchHostHint(host)}`);
+        }
+        if (isHostDenied(host, deny)) {
+          throw new Error(`[scope] ${hostDenyHint(host)}`);
+        }
+        const key = fetchCountKey(parsed.toString());
+        if (skipTargetKey && key === skipTargetKey) {
+          skipTargetKey = undefined;
+        } else {
+          const used = counts.get(host) ?? 0;
+          if (used >= maxPerHost) {
+            throw new Error(
+              `[scope] 本题已抓取 ${host} ${used} 次（上限 ${maxPerHost}），不再重复抓取；请用已有信息或换其它站点。`,
+            );
+          }
+          counts.set(host, used + 1);
+        }
+        return baseFetch(parsed.toString(), init);
+      }) as typeof fetch;
+
+      return tool.run(input, { ...ctx, fetch: guardedFetch });
     },
   };
 }
@@ -142,6 +221,55 @@ export function capToolCalls(tool: ToolDefinition, maxCalls: number): ToolDefini
           }),
         };
       }
+      return tool.run(input, ctx);
+    },
+  };
+}
+
+/** 与 web_search 内部去重口径一致：query + queries 去重后最多算 4 个查询单位。 */
+export function countSearchQueryUnits(input: Record<string, unknown>): number {
+  const raw: string[] = [];
+  const primary = typeof input.query === "string" ? input.query.trim().slice(0, 200) : "";
+  if (primary) raw.push(primary);
+  if (Array.isArray(input.queries)) {
+    for (const item of input.queries) {
+      if (typeof item === "string" && item.trim()) raw.push(item.trim().slice(0, 200));
+    }
+  }
+  return [...new Set(raw)].slice(0, 4).length;
+}
+
+/**
+ * 搜索预算按「实际查询数」而不是「工具调用次数」记账。
+ *
+ * web_search 的 queries 数组一次最多并行 4 个查询、还会在内部递归调用自身；
+ * 只数外层调用会让预算被放大数倍。这里与内部去重口径保持一致，把一次多查询按
+ * 实际查询条数计入本题总搜索额度。
+ */
+export function capSearchQueries(tool: ToolDefinition, maxQueries: number): ToolDefinition {
+  let used = 0;
+  return {
+    ...tool,
+    async run(input, ctx) {
+      const weight = Math.max(1, countSearchQueryUnits(input));
+      const remaining = maxQueries - used;
+      if (remaining <= 0) {
+        return {
+          content: JSON.stringify({
+            skipped: true,
+            hint: `本题搜索额度已用完（上限 ${maxQueries} 次查询）。请停止检索，基于已有信息直接作答；没查到的确切值就如实说明，不要再用新关键词重试。`,
+          }),
+        };
+      }
+      if (weight > remaining) {
+        return {
+          content: JSON.stringify({
+            skipped: true,
+            hint: `本次请求包含 ${weight} 个查询，但本题搜索额度只剩 ${remaining} 个（总上限 ${maxQueries}）。请减少 queries 数量或只保留最关键的一个查询后重试。`,
+          }),
+        };
+      }
+      used += weight;
       return tool.run(input, ctx);
     },
   };
@@ -366,10 +494,12 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
       if (!/^https?:\/\//i.test(url)) {
         return { content: `[error] 只支持 http/https 链接，收到 ${url.slice(0, 80)}`, isError: true };
       }
+      const verdict = ctx.scope.canFetchUrl(url);
+      if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
       const target = resolveInside(cwd, rel);
       if (!target) return { content: `[scope] 拒绝写入 ${rel}：路径必须落在本题工作目录内`, isError: true };
 
-      const doFetch = options.fetchImpl ?? fetch;
+      const doFetch = ctx.fetch ?? fetch;
       let resp: Response;
       try {
         resp = await doFetch(url, { signal: ctx.signal, redirect: "follow" });
@@ -383,6 +513,11 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
           }),
           isError: false,
         };
+      }
+      const finalUrl = resp.url || url;
+      const finalVerdict = ctx.scope.canFetchUrl(finalUrl);
+      if (!finalVerdict.allowed) {
+        return { content: `[scope] 重定向到 ${new URL(finalUrl).hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
       }
       if (!resp.ok) {
         return { content: `[error] 下载失败 HTTP ${resp.status} ${resp.statusText}：${url.slice(0, 120)}`, isError: true };

@@ -210,6 +210,46 @@ async function fetchWithTimeout(
   }
 }
 
+/** 流式读取响应体并限制最大字节数，避免未知 Content-Length 的大文件整块进内存。 */
+async function readResponseBodyCapped(
+  resp: Response,
+  maxBytes: number,
+): Promise<{ buf: Buffer | null; tooLarge: boolean }> {
+  const contentLength = Number(resp.headers?.get?.("content-length") ?? "");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { buf: null, tooLarge: true };
+  }
+  const body = resp.body;
+  if (body && typeof (body as ReadableStream<Uint8Array>).getReader === "function") {
+    const reader = (body as ReadableStream<Uint8Array>).getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { buf: null, tooLarge: true };
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* 已释放 */
+      }
+    }
+    return { buf: Buffer.concat(chunks, total), tooLarge: false };
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.byteLength > maxBytes) return { buf: null, tooLarge: true };
+  return { buf, tooLarge: false };
+}
+
 async function scrapeWithRenderService(
   url: string,
   doFetch: typeof fetch,
@@ -277,20 +317,27 @@ async function scrapeWithJinaReader(
   }
 }
 
-/** 外部渲染/阅读通道：Firecrawl 优先，失败后尝试 Jina Reader。 */
+/** 外部渲染/阅读通道：默认 Jina Reader；Firecrawl 仅在显式允许时优先调用（控制额度）。 */
 async function scrapeWithFallback(
   url: string,
   doFetch: typeof fetch,
   signal?: AbortSignal,
-  opts: { onlyMainContent?: boolean; waitFor?: number } = {},
+  opts: { onlyMainContent?: boolean; waitFor?: number; allowFirecrawl?: boolean } = {},
 ): Promise<{ text: string; via: "render" | "jina" } | null> {
-  const md = await scrapeWithRenderService(url, doFetch, signal, opts);
-  if (md && !(looksBlocked(md) && md.length < 4000)) {
-    return { text: md, via: "render" };
+  if (opts.allowFirecrawl === true) {
+    const md = await scrapeWithRenderService(url, doFetch, signal, opts);
+    if (md && !(looksBlocked(md) && md.length < 4000)) {
+      return { text: md, via: "render" };
+    }
   }
   const jina = await scrapeWithJinaReader(url, doFetch, signal);
   if (jina) return { text: jina, via: "jina" };
   return null;
+}
+
+/** 隐式（非用户显式 render:true）回退是否允许消耗 Firecrawl 额度；默认关闭，Jina 仍可用。 */
+function implicitFirecrawlRenderEnabled(): boolean {
+  return process.env.LINGMING_ENABLE_FIRECRAWL_RENDER === "1";
 }
 
 /** 从 Markdown 包裹（```json ... ```）里抠出第一个 JSON 值 */
@@ -568,6 +615,20 @@ function cachedFailureResponse(cache: PageCache, rawUrl: string): { content: str
 }
 
 export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefinition {
+  const renderLimitRaw = process.env.LINGMING_BENCH_MAX_FIRECRAWL_RENDERS;
+  const maxFirecrawlRenders =
+    renderLimitRaw === undefined || renderLimitRaw.trim() === ""
+      ? 2
+      : Math.max(0, Math.floor(Number(renderLimitRaw)) || 0);
+  let firecrawlRenders = 0;
+  /** 显式 render:true 可走 Firecrawl；隐式兜底默认关闭，且整题最多消耗 maxFirecrawlRenders 次。 */
+  const takeFirecrawlSlot = (explicit: boolean): boolean => {
+    if (!process.env.LINGMING_FIRECRAWL_KEY) return false;
+    if (!explicit && !implicitFirecrawlRenderEnabled()) return false;
+    if (firecrawlRenders >= maxFirecrawlRenders) return false;
+    firecrawlRenders += 1;
+    return true;
+  };
   const tool: ToolDefinition = {
     name: "web_fetch",
     // 单独放宽抓取超时（默认 15s → 30s）：覆盖直接抓取 + 渲染兜底。
@@ -680,7 +741,8 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         };
       }
       const rawUrl = str(input, "url");
-      const verdict = ctx.scope.canFetchUrl(rawUrl);
+      const renderRequested = input.render === true;
+      const verdict = ctx.scope.canFetchUrl(rawUrl, { allowDenied: renderRequested });
       if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
 
       const limit = Math.min(num(input, "maxBytes", MAX_BYTES), MAX_BYTES);
@@ -730,9 +792,27 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         return { content: JSON.stringify(built.payload), isError: false };
       };
 
+      let renderTried = false;
       if (input.render === true) {
-        const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, { waitFor: 1500 });
+        renderTried = true;
+        const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, {
+          waitFor: 1500,
+          allowFirecrawl: takeFirecrawlSlot(true),
+        });
         if (rendered) return respondRendered(rendered);
+        // 被禁用直接抓取的站点：外部渲染失败后也不能回退直连，避免撞平台 TLS 核验。
+        const renderHost = new URL(rawUrl).hostname;
+        if (ctx.scope.isDeniedHost(renderHost)) {
+          return {
+            content: JSON.stringify({
+              url: rawUrl,
+              skipped: true,
+              status: 0,
+              hint: "该站点禁止直接抓取，外部渲染也没有拿到正文；请改用搜索摘要或其它来源，不要重复抓取。",
+            }),
+            isError: false,
+          };
+        }
         // 渲染服务不可用时继续走普通抓取
       }
 
@@ -755,7 +835,12 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       }
 
       if (!resp) {
-        const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, { waitFor: 1500 });
+        const rendered = renderTried
+          ? null
+          : await scrapeWithFallback(rawUrl, doFetch, ctx.signal, {
+              waitFor: 1500,
+              allowFirecrawl: takeFirecrawlSlot(false),
+            });
         if (rendered) return respondRendered(rendered);
         const payload = {
           url: rawUrl,
@@ -799,7 +884,12 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           statusLooksBlocked ||
           looksLikeEmptyShell(html, text);
         if (shouldRender) {
-          const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
+          const rendered = renderTried
+            ? null
+            : await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, {
+                waitFor: 1500,
+                allowFirecrawl: takeFirecrawlSlot(false),
+              });
           if (rendered) {
             const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);
             cache.set(rawUrl, built.page);
@@ -872,7 +962,12 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
 
       // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
       if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
-        const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
+        const rendered = renderTried
+          ? null
+          : await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, {
+              waitFor: 1500,
+              allowFirecrawl: takeFirecrawlSlot(false),
+            });
         if (rendered) {
           const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);
           cache.set(rawUrl, built.page);
@@ -1224,9 +1319,16 @@ export function createWebListTool(): ToolDefinition {
           stopReason = "重定向越出允许范围";
           break;
         }
+        const MAX_LIST_PAGE_BYTES = 4 * 1024 * 1024;
         let buf: Buffer;
         try {
-          buf = Buffer.from(await resp.arrayBuffer());
+          const loaded = await readResponseBodyCapped(resp, MAX_LIST_PAGE_BYTES);
+          if (!loaded.buf) {
+            firstError = `第 ${pages} 页超过单页大小上限 ${MAX_LIST_PAGE_BYTES} 字节`;
+            stopReason = "页面过大";
+            break;
+          }
+          buf = loaded.buf;
         } catch (err) {
           firstError = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
           stopReason = "读取页面失败";
@@ -1245,7 +1347,17 @@ export function createWebListTool(): ToolDefinition {
           break;
         }
         if (order === "unknown" && pageRows.length >= 2) {
-          order = pageRows[0]!.date >= pageRows[pageRows.length - 1]!.date ? "desc" : "asc";
+          // 用多数相邻行判断顺序，避免首页置顶旧公告把首尾比较带偏。
+          let descPairs = 0;
+          let ascPairs = 0;
+          for (let i = 0; i + 1 < pageRows.length; i += 1) {
+            const a = pageRows[i]!.date;
+            const b = pageRows[i + 1]!.date;
+            if (a > b) descPairs += 1;
+            else if (a < b) ascPairs += 1;
+          }
+          if (descPairs > ascPairs) order = "desc";
+          else if (ascPairs > descPairs) order = "asc";
         }
         let pageMin = "9999-99-99";
         let pageMax = "0000-00-00";
@@ -1260,12 +1372,12 @@ export function createWebListTool(): ToolDefinition {
         if (!earliest || pageMin < earliest) earliest = pageMin;
         if (!latest || pageMax > latest) latest = pageMax;
 
-        // 已越过日期区间（列表倒序：更早页只会更旧；正序：更后页只会更新）
-        if (order === "desc" && dateFrom && pageMin < dateFrom) {
+        // 只有整页都越过日期区间才停止：列表可能把旧公告置顶在首页，按 pageMin 判断会过早截断。
+        if (order === "desc" && dateFrom && pageMax < dateFrom) {
           stopReason = "已翻到起始日期之前";
           break;
         }
-        if (order === "asc" && dateTo && pageMax > dateTo) {
+        if (order === "asc" && dateTo && pageMin > dateTo) {
           stopReason = "已翻到结束日期之后";
           break;
         }
@@ -1307,7 +1419,8 @@ export function createWebListTool(): ToolDefinition {
       if (allRows.length === 0) {
         payload.hint = "未识别到列表条目：可确认起始 URL 是否为列表第一页（含日期列表），或改用 web_fetch 查看页面结构。";
       }
-      return { content: JSON.stringify(payload), isError: false };
+      const firstPageFailed = Boolean(firstError && pages <= 1 && allRows.length === 0);
+      return { content: JSON.stringify(payload), isError: firstPageFailed };
     },
   };
 }
@@ -1579,13 +1692,20 @@ export const readImageTool: ToolDefinition = {
       };
     }
 
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (buf.byteLength > 6 * 1024 * 1024) {
+    const finalUrl = new URL(resp.url || rawUrl);
+    const finalVerdict = ctx.scope.canFetchUrl(finalUrl.toString());
+    if (!finalVerdict.allowed) {
+      return { content: `[scope] 重定向到 ${finalUrl.hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
+    }
+
+    const loaded = await readResponseBodyCapped(resp, 6 * 1024 * 1024);
+    if (!loaded.buf) {
       return {
-        content: JSON.stringify({ url: rawUrl, bytes: buf.byteLength, text: "", hint: "图片过大（超过 6MB），无法读取。试试 extract_images 拿原图直链（去掉缩放/裁剪参数后的图通常更小），或直接 web_search 搜图里的关键文字取答案。" }),
+        content: JSON.stringify({ url: rawUrl, bytes: 0, text: "", hint: "图片过大（超过 6MB），无法读取。试试 extract_images 拿原图直链（去掉缩放/裁剪参数后的图通常更小），或直接 web_search 搜图里的关键文字取答案。" }),
         isError: false,
       };
     }
+    const buf = loaded.buf;
     const contentType = (resp.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
     const guessed = contentType.startsWith("image/") ? contentType : guessImageTypeFromUrl(rawUrl);
     if (!guessed) {

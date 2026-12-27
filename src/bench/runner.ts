@@ -20,7 +20,7 @@ import { Scope } from "../scope";
 import { Session, type SessionEvent } from "../session";
 import { ToolRegistry } from "../tools/registry";
 import { DEFAULT_TOOL_NAMES, createToolset } from "../tools/toolset";
-import { collectTavilyKeys, normalizeProvider } from "../tools/builtin/websearch";
+import { clearSearchCache, collectTavilyKeys, normalizeProvider } from "../tools/builtin/websearch";
 import { weiboSearchTool } from "../tools/builtin/weibo";
 import type { ToolContext, ToolDefinition } from "../tools/types";
 import type { ToolCall, ToolMessage } from "../types";
@@ -28,7 +28,7 @@ import { DeadlineFinalizeLLM, FinalizeLLM } from "./finalize";
 import { endTask, startTask } from "./memory";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, extractAttachments, type Attachment } from "./redact";
-import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, createBenchTools, type Artifact } from "./tools";
+import { DEFAULT_FETCH_DENY, capFetchPerHost, capSearchQueries, capToolCalls, createBenchTools, type Artifact } from "./tools";
 import { TraceWriter } from "./trace";
 import { REATTACH_LIMIT_BYTES, buildOcrInjection, buildUserContent, loadImages, ocrImages, VisionLLM } from "./vision";
 
@@ -101,6 +101,15 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const cwd = resolve(options.cwd ?? process.cwd());
   const log = options.log ?? ((line: string) => process.stderr.write(`${line}\n`));
   const warnings: string[] = [];
+
+  // 预算从 runBench 一开始计算：预检、图片下载和 OCR 都算在题目的总时限内，
+  // 避免预检拖很久后模型只剩很少时间（甚至还没进主循环就整题超时）。
+  const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
+  const finalizeReserveMs = Math.min(35_000, Math.max(200, Math.floor(budgetMs * 0.22)));
+  const finalizeAtMs = started + Math.max(0, budgetMs - finalizeReserveMs);
+
+  // 每题独立的搜索缓存：同题内重复查询省额度，换题必须清空，防止串题或捏造引用。
+  clearSearchCache();
 
   const attachments = extractAttachments(options.task);
   const redactor = new Redactor({ secrets: [options.apiKey], attachments });
@@ -305,25 +314,42 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   // 模型拒绝 content 数组时 VisionLLM 会自动退回纯文本，不会让整题挂掉。
   const imageLoad =
     attachments.some((a) => a.kind === "image")
-      ? await loadImages(attachments, fetchImpl, AbortSignal.timeout(20_000))
+      ? await (async () => {
+          const left = finalizeAtMs - Date.now();
+          if (left <= 1_000) {
+            return { images: [], notes: ["预检预算不足，跳过图片下载"], bytes: 0 };
+          }
+          return loadImages(attachments, fetchImpl, AbortSignal.timeout(Math.min(20_000, left)));
+        })()
       : { images: [], notes: [] as string[], bytes: 0 };
 
   // 图片题的关键线索只在像素里。即使 vision 通道后面被网关降级，也要先把图里的
   // 文字提前 OCR 出来注入题面——这是满分选手 annotate() 的思路，也是图片题不丢分的关键。
   // 复用同一个 baseLlm（走平台代理），不额外新建客户端。OCR 失败只记 warnings，不影响作答。
+  // 注意 OCR 共享总超时且受题目剩余预算约束：多张大图不能把进入主循环前的时间吃光。
   let ocrInjection = "";
   if (imageLoad.images.length > 0) {
-    try {
-      const ocr = await ocrImages(imageLoad.images, baseLlm);
-      ocrInjection = buildOcrInjection(ocr);
-      const okCount = ocr.filter((r) => r.ok).length;
-      if (okCount > 0) {
-        log(`[bench] 图片 OCR：${okCount}/${imageLoad.images.length} 张提取到文字`);
-      } else {
-        warnings.push("图片 OCR 未提取到文字（模型可能不支持读图，退回靠搜索）");
+    const ocrLeft = finalizeAtMs - Date.now();
+    if (ocrLeft <= 1_000) {
+      warnings.push("预检预算不足，跳过图片 OCR");
+    } else {
+      try {
+        const ocr = await ocrImages(imageLoad.images, baseLlm, {
+          timeoutMs: Math.min(intOr(env.LINGMING_BENCH_OCR_MS, 25_000), ocrLeft),
+        });
+        ocrInjection = buildOcrInjection(ocr);
+        const okCount = ocr.filter((r) => r.ok).length;
+        if (okCount > 0) {
+          log(`[bench] 图片 OCR：${okCount}/${imageLoad.images.length} 张提取到文字`);
+        } else {
+          const skipped = ocr.some((r) => (r.reason ?? "").includes("总超时"));
+          warnings.push(
+            skipped ? "图片 OCR 超过总时限，已跳过（退回靠搜索）" : "图片 OCR 未提取到文字（模型可能不支持读图，退回靠搜索）",
+          );
+        }
+      } catch (err) {
+        warnings.push(`图片 OCR 失败：${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
       }
-    } catch (err) {
-      warnings.push(`图片 OCR 失败：${err instanceof Error ? err.message.slice(0, 120) : String(err)}`);
     }
   }
 
@@ -355,6 +381,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     // 百度 cookie：无 cookie 时百度稳定撞安全验证，带浏览器 cookie 才能返回中文结果。
     searchBaiduCookie: pick(env.LINGMING_BAIDU_COOKIE),
     fetchImpl,
+    // 同题内重复查询命中缓存：省 API 额度，也避免重复调用把同一结果记为多次工具调用。
+    // 每题开始时有 clearSearchCache()，不同题目之间不共享。
+    searchCache: true,
   });
   // 产物回调必须在构造时传入，所以这里先建表、再建"带记账"的文件工具
   const artifacts = new Map<string, Artifact & { text?: string }>();
@@ -372,16 +401,16 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
    *   - 上限 2 太紧，误伤了「需要翻页/多次访问同一站点」的正当场景：
    *     华南理工统计通知条数题要翻列表页到 2024 年（约第 3~5 页），Dove's Guide 题要
    *     先在站点里摸清正确 URL 再抓正文——都在第 2 次之后就被「同站上限」掐断，直接判错。
-   *     上限提到 5：给「列表页翻页 + 详情页」留足余地，同时仍远低于会触发平台
-   *     「无法验证 HTTPS 连接」的反复抓取（那通常是十几二十次死磕同一 URL 才触发）。
-   *   - 完全 0 次则「数骰子→查 RFC」这类题会搜到 60s 超时，连启动预检都过不去。
+   *   - 普通抓取默认 8：给「列表页 + 多篇详情页」留足余地，同时避免十几二十次死磕同一主机
+   *     触发平台「无法验证 HTTPS 连接」；web_list 单题可能翻到 20 页，单独用更宽的预算。
    */
   // 注意不能用 intOr：它把 0 当非法值回退默认，而 0 恰好是「完全不抓」这个有效档位
-  const fetchPerHostRaw = env.LINGMING_BENCH_FETCH_PER_HOST;
-  const fetchPerHost =
-    fetchPerHostRaw === undefined || fetchPerHostRaw.trim() === ""
-      ? 16
-      : Math.max(0, Math.floor(Number(fetchPerHostRaw)) || 0);
+  const rawPerHost = (name: string, fallback: number): number => {
+    const raw = env[name];
+    return raw === undefined || raw.trim() === "" ? fallback : Math.max(0, Math.floor(Number(raw)) || 0);
+  };
+  const fetchPerHost = rawPerHost("LINGMING_BENCH_FETCH_PER_HOST", 8);
+  const webListPerHost = rawPerHost("LINGMING_BENCH_WEB_LIST_PER_HOST", 20);
   const allowFetch = fetchPerHost > 0;
   const deny = pick(env.LINGMING_BENCH_FETCH_DENY)
     ?.split(",")
@@ -398,6 +427,13 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       }
       continue;
     }
+    if (tool.name === "web_list") {
+      // 列表翻页可能几十页，单独给预算；同样受 allowFetch 和 deny 列表约束
+      if (allowFetch && webListPerHost > 0) {
+        tools.push(capFetchPerHost(tool, webListPerHost, deny));
+      }
+      continue;
+    }
     if (tool.name === "extract_images" || tool.name === "extract_links" || tool.name === "read_image") {
       // extract_images / read_image 会真的抓网页/下载图片（extract_links 虽只处理 HTML，
       // 但共用 deny 更稳），同样要过 deny + 每主机上限：否则模型可绕道抓 zhihu 等 UGC 站，
@@ -408,16 +444,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       continue;
     }
     if (tool.name === "web_search") {
-      // 搜索次数软上限：无解题会让模型死磕十几二十次，长时间高频请求会触发平台
-      // 临时代理的证书 bug 整题作废。上限内足够正常题拿到答案，无解题则被迫收尾。
-      // 注意：不要收紧到 2——「查某人学历/精确计数」这类题必须「搜主体 → 再搜主体+字段」多步，
-      // 上限 2 会让模型在拿到主体后、还没来得及查字段就被掐断。6 次足够覆盖
-      // 「主查 + 补角度 + 查字段」，又不至于死磕到耗尽预算。
+      // 搜索次数软上限：按查询单位（query + queries 去重截断后）计费，避免一次调用塞多条
+      // 查询绕过上限。无解题会让模型死磕十几二十次，长时间高频请求会触发平台临时代理的
+      // 证书 bug 整题作废。上限内足够正常题拿到答案，无解题则被迫收尾。
       // 注意不能用 intOr（0 要能表示「不限」之外的语义，这里 0 当非法回退默认）。
       const raw = env.LINGMING_BENCH_MAX_SEARCHES;
       const maxSearches =
         raw === undefined || raw.trim() === "" ? 6 : Math.max(0, Math.floor(Number(raw)) || 0);
-      if (maxSearches > 0) tools.push(capToolCalls(tool, maxSearches));
+      if (maxSearches > 0) tools.push(capSearchQueries(tool, maxSearches));
       else tools.push(tool);
       continue;
     }
@@ -429,8 +463,9 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
 
   const scope = new Scope({
     allowedTools: tools.map((t) => t.name),
-    // 评测题的附件在任意域名下，不能预设白名单；内网地址仍由 scope 拦
+    // 评测题的附件在任意域名下，不能预设白名单；deny 站点由 deniedHosts 统一拦（含重定向终跳）
     allowedHosts: undefined,
+    deniedHosts: deny,
     maxTurns,
     maxToolCalls,
     maxOutputChars: DEFAULTS.maxOutputChars,
@@ -474,13 +509,6 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   /** 最后一条 assistant 的正文，用来判断是否需要补一条有内容的收尾 */
   let lastAssistantContent = "";
 
-  const budgetStart = Date.now();
-  const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
-  // 留出收尾时间：到点后不再启动新工具，并强制模型基于已有信息输出最终答案，
-  // 避免在硬超时瞬间被中断而只能提交「任务超时」。
-  const finalizeReserveMs = Math.min(35_000, Math.max(200, Math.floor(budgetMs * 0.22)));
-  const finalizeAtMs = budgetStart + Math.max(0, budgetMs - finalizeReserveMs);
-
   const registry = new TracingRegistry(trace, () => currentTurn, finalizeAtMs);
   // 旁路只是"多记一笔"，工具表必须真的装进去 —— 漏这一步所有调用都会判未知工具
   registry.register(...tools);
@@ -500,7 +528,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), budgetMs);
+  const hardRemainingMs = Math.max(1_000, budgetMs - (Date.now() - started));
+  const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), hardRemainingMs);
   const deadlineLlm = new DeadlineFinalizeLLM(llm, finalizeAtMs);
 
   let result: LoopResult;
@@ -692,43 +721,76 @@ function traceArguments(call: ToolCall): Record<string, unknown> {
   return { _raw_arguments: call.rawArgs.slice(0, 2000) };
 }
 
-/** 最终答案清洗：去掉「依据/来源：…」长说明尾段和作答后的自我否定句，只保留可直接判分的结论。 */
+const HEDGE_SENTENCE_RE =
+  /尚未(?:得到)?确认|尚未核实|无法确认|无法核实|无法确定|不能确认|未能确认|无法读取|读不到|拿不到|需(?:要)?登录|待核实|需要说明的是|无法从/;
+
+/** 最终答案清洗：只去掉尾部整块的「来源/依据」说明，保留换行、列表、表格与不确定性字段。 */
 export function compactBenchAnswer(raw: string): string {
   const original = raw.trim();
   if (!original) return original;
   let text = original;
-  const cut = /(?:^|\n)\s*(?:依据|证据|参考来源|参考资料|来源|数据来源|引用)\s*[：:]/.exec(text);
-  if (cut && cut.index > 0) text = text.slice(0, cut.index).trim();
-  const hedge = /尚未(?:得到)?确认|尚未核实|无法确认|无法核实|无法确定|不能确认|未能确认|无法读取|读不到|拿不到|需(?:要)?登录|待核实|需要说明的是|无法从/;
-  const parts = text
-    .split(/(?<=[。！？；!?;])\s*|\n+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (parts.length > 1) {
-    const kept = [parts[0]!, ...parts.slice(1).filter((s) => !hedge.test(s))];
-    const rebuilt = kept.join("").trim();
-    if (rebuilt.length >= 2) text = rebuilt;
+
+  // 1) 仅按行删除尾部的来源/依据块：命中行必须不是首行，且前面已有实际作答内容。
+  //    不碰行内出现的“来源”字样，也不删首行/答案字段。
+  const lines = text.split(/\r?\n/);
+  const refLineRe = /^\s*(?:依据|证据|参考来源|参考资料|来源|数据来源|引用)\s*[：:]/;
+  const citationLikeRe = /^\s*(?:\[\d+\]|https?:\/\/|www\.|链接\s*[：:]|URL\s*[：:])/i;
+  const isTailRefBlock = (start: number): boolean => {
+    let refLines = 0;
+    let strongCitation = false;
+    for (let j = start; j < lines.length; j += 1) {
+      const line = lines[j]!.trim();
+      if (!line) continue;
+      if (refLineRe.test(lines[j]!)) {
+        refLines += 1;
+        if (line.length > 30 || /https?:\/\/|www\.|《|》|\[\d+\]/.test(line)) strongCitation = true;
+        continue;
+      }
+      if (citationLikeRe.test(lines[j]!)) {
+        strongCitation = true;
+        continue;
+      }
+      return false;
+    }
+    // 单行短“来源：xxx”很可能本身是答案字段，只有明确的引用块才删。
+    return refLines > 0 && (strongCitation || refLines >= 2);
+  };
+  for (let i = 1; i < lines.length; i += 1) {
+    if (!refLineRe.test(lines[i]!)) continue;
+    const before = lines.slice(0, i).join("\n").trim();
+    if (before.length > 0 && isTailRefBlock(i)) {
+      text = before;
+      break;
+    }
   }
-  // 特别长的说明文：保留第一句结论 + 后续带数字的并列结论（最多 3 条），避免判分只看到铺垫
-  if (text.length > 280) {
+
+  // 2) 仅在“无换行的纯说明文”上做超长压缩；表格、列表、多行字段一律原样保留。
+  //    不确定性/未核实说明是判分允许的诚实表述，压缩时也保留。
+  const structured =
+    /\r?\n/.test(text) ||
+    /^\s*(?:[-*+•]|\d+[.、)])\s/.test(text) ||
+    /^\s*\|/.test(text) ||
+    /\|.*\|/.test(text);
+  if (!structured && text.length > 280) {
     const sentences = text
       .split(/(?<=[。！？；!?;])(?![》」”’）)\]])/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 6);
     if (sentences.length > 1) {
-      const kept: string[] = [];
-      let total = 0;
-      for (const s of sentences) {
-        if (kept.length === 0) {
+      const kept: string[] = [sentences[0]!];
+      let total = sentences[0]!.length;
+      let extraNumeric = 0;
+      for (const s of sentences.slice(1)) {
+        if (HEDGE_SENTENCE_RE.test(s)) {
           kept.push(s);
           total += s.length;
           continue;
         }
         if (!/\d/.test(s)) continue;
-        if (kept.length >= 3) break;
-        if (total + s.length > 420) break;
+        if (extraNumeric >= 3 || total + s.length > 420) break;
         kept.push(s);
         total += s.length;
+        extraNumeric += 1;
       }
       const condensed = kept.join("").trim();
       if (condensed.length >= 2 && condensed.length < text.length) text = condensed;

@@ -43,6 +43,8 @@ export interface ToolsetOptions {
   searchBaiduCookie?: string;
   /** 便于测试注入 fetch */
   fetchImpl?: typeof fetch;
+  /** 是否启用搜索缓存；未指定时沿用 createWebSearchTool 默认（生产开启、测试注入 fetch 时关闭） */
+  searchCache?: boolean;
   /** 本题级网页缓存；web_fetch 与 web_read 共享 */
   pageCache?: PageCache;
 }
@@ -62,6 +64,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
             firecrawlKey: options.searchFirecrawlKey,
             baiduCookie: options.searchBaiduCookie,
             fetchImpl: options.fetchImpl,
+            cache: options.searchCache,
           }),
         );
         break;

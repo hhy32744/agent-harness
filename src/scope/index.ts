@@ -17,6 +17,8 @@ export interface ScopePolicy {
   deniedTools?: string[];
   /** 允许抓取的主机名白名单，支持 `example.com` 与 `*.example.com`；undefined 表示不限制 */
   allowedHosts?: string[];
+  /** 禁止直接抓取的主机名后缀（如 UGC 平台）；优先级高于 allowedHosts，后缀匹配 */
+  deniedHosts?: string[];
   /** agent loop 的最大轮次 */
   maxTurns: number;
   /** 整个会话最多允许的工具调用次数 */
@@ -70,8 +72,22 @@ export class Scope {
     return { allowed: true };
   }
 
-  /** 主机白名单判定，`*.example.com` 同时匹配子域 */
-  canFetchHost(hostname: string): CheckResult {
+  /** 是否命中抓取禁用列表（后缀匹配，按标签边界） */
+  isDeniedHost(hostname: string): boolean {
+    const deny = this.policy.deniedHosts;
+    if (!deny || deny.length === 0) return false;
+    const host = hostname.toLowerCase().replace(/\.$/, "");
+    return deny.some((suffix) => {
+      const s = suffix.toLowerCase().replace(/\.$/, "");
+      return Boolean(s) && (host === s || host.endsWith(`.${s}`));
+    });
+  }
+
+  /** 主机白名单 + 黑名单判定，`*.example.com` 同时匹配子域 */
+  canFetchHost(hostname: string, opts: { allowDenied?: boolean } = {}): CheckResult {
+    if (!opts.allowDenied && this.isDeniedHost(hostname)) {
+      return { allowed: false, reason: `主机 ${hostname} 在抓取禁用列表中` };
+    }
     const allow = this.policy.allowedHosts;
     if (!allow) return { allowed: true };
     const host = hostname.toLowerCase();
@@ -85,7 +101,7 @@ export class Scope {
     return { allowed: false, reason: `主机 ${hostname} 不在抓取白名单 ${allow.join(",")} 中` };
   }
 
-  canFetchUrl(raw: string): CheckResult {
+  canFetchUrl(raw: string, opts: { allowDenied?: boolean } = {}): CheckResult {
     let url: URL;
     try {
       url = new URL(raw);
@@ -95,6 +111,6 @@ export class Scope {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
       return { allowed: false, reason: `只允许 http/https，收到 ${url.protocol}` };
     }
-    return this.canFetchHost(url.hostname);
+    return this.canFetchHost(url.hostname, opts);
   }
 }

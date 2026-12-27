@@ -486,11 +486,13 @@ test("web_fetch 失败结果也会缓存，重复调用不再出网", async () =
   }
 });
 
-test("web_fetch 遇到验证页时自动走 Firecrawl，失败后走 Jina Reader 兜底", async () => {
+test("web_fetch 显式开启隐式 Firecrawl 渲染时遇到验证页自动走 Firecrawl，失败后走 Jina Reader 兜底", async () => {
   const oldJina = process.env.LINGMING_DISABLE_JINA;
   const oldFc = process.env.LINGMING_FIRECRAWL_KEY;
+  const oldEnable = process.env.LINGMING_ENABLE_FIRECRAWL_RENDER;
   delete process.env.LINGMING_DISABLE_JINA;
   process.env.LINGMING_FIRECRAWL_KEY = "fc-test-key";
+  process.env.LINGMING_ENABLE_FIRECRAWL_RENDER = "1";
   try {
     const blockedHtml = "<html><body>安全验证，请完成人机校验</body></html>";
     const scope = new Scope({ allowedTools: ["web_fetch"] });
@@ -550,6 +552,50 @@ test("web_fetch 遇到验证页时自动走 Firecrawl，失败后走 Jina Reader
     else process.env.LINGMING_DISABLE_JINA = oldJina;
     if (oldFc === undefined) delete process.env.LINGMING_FIRECRAWL_KEY;
     else process.env.LINGMING_FIRECRAWL_KEY = oldFc;
+    if (oldEnable === undefined) delete process.env.LINGMING_ENABLE_FIRECRAWL_RENDER;
+    else process.env.LINGMING_ENABLE_FIRECRAWL_RENDER = oldEnable;
+  }
+});
+
+test("web_fetch 默认关闭隐式 Firecrawl 渲染，验证页只走 Jina 兜底，不偷偷扣 Firecrawl 额度", async () => {
+  const oldJina = process.env.LINGMING_DISABLE_JINA;
+  const oldFc = process.env.LINGMING_FIRECRAWL_KEY;
+  const oldEnable = process.env.LINGMING_ENABLE_FIRECRAWL_RENDER;
+  delete process.env.LINGMING_DISABLE_JINA;
+  process.env.LINGMING_FIRECRAWL_KEY = "fc-test-key";
+  delete process.env.LINGMING_ENABLE_FIRECRAWL_RENDER;
+  try {
+    const blockedHtml = "<html><body>安全验证，请完成人机校验</body></html>";
+    const seen: string[] = [];
+    const stub = (async (url: string | URL) => {
+      const u = String(url);
+      seen.push(u);
+      if (u.startsWith("https://r.jina.ai/")) {
+        return new Response("Jina 提取的正文", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      return new Response(blockedHtml, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }) as unknown as typeof fetch;
+    const scope = new Scope({ allowedTools: ["web_fetch"] });
+    const out = await createFetchUrlTool(new PageCache()).run(
+      { url: "https://blocked.example/c" },
+      { scope, sessionId: "s", logger: () => {}, fetch: stub },
+    );
+    const parsed = JSON.parse(out.content) as { via?: string };
+    assert.equal(parsed.via, "jina");
+    assert.equal(seen.some((u) => u.includes("api.firecrawl.dev")), false);
+  } finally {
+    if (oldJina === undefined) delete process.env.LINGMING_DISABLE_JINA;
+    else process.env.LINGMING_DISABLE_JINA = oldJina;
+    if (oldFc === undefined) delete process.env.LINGMING_FIRECRAWL_KEY;
+    else process.env.LINGMING_FIRECRAWL_KEY = oldFc;
+    if (oldEnable === undefined) delete process.env.LINGMING_ENABLE_FIRECRAWL_RENDER;
+    else process.env.LINGMING_ENABLE_FIRECRAWL_RENDER = oldEnable;
   }
 });
 

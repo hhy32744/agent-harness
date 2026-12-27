@@ -21,8 +21,10 @@ import { Redactor, extractAttachments, isSignedUrl, stripSignedQuery } from "../
 import { createBenchTools, resolveInside } from "../src/bench/tools";
 import { TraceWriter } from "../src/bench/trace";
 import { buildBenchSystemPrompt } from "../src/bench/prompt";
-import { DEFAULT_FETCH_DENY, capFetchPerHost, capToolCalls, isHostDenied } from "../src/bench/tools";
-import { confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
+import { DEFAULT_FETCH_DENY, capFetchPerHost, capSearchQueries, capToolCalls, isHostDenied } from "../src/bench/tools";
+import { compactBenchAnswer, confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
+import { clearSearchCache, createWebSearchTool } from "../src/tools/builtin/websearch";
+import { Scope, createWebListTool } from "../src";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import { DeadlineFinalizeLLM, FinalizeLLM, TIME_FINALIZE_INSTRUCTION } from "../src/bench/finalize";
 import { cosine, tokenize } from "../src/bench/memory";
@@ -968,4 +970,217 @@ test("playbook 工具：省略 topic 返回目录，传入 topic 返回策略卡
   const detail = JSON.parse(card.content) as { id: string; steps: string[] };
   assert.equal(detail.id, "web_listing");
   assert.ok(detail.steps.length >= 3);
+});
+
+// ---------------------------------------------------------------- P0 回归
+
+test("compactBenchAnswer：保留换行/表格/不确定性字段，只裁剪尾部长引用块", () => {
+  const rich = [
+    "结论：2024 年共 3 门",
+    "",
+    "| 字段 | 数值 |",
+    "| --- | --- |",
+    "| 时间 | 2024-09-01 |",
+    "| 备注 | 待核实 |",
+    "无法确认是否包含补考安排。",
+    "来源：教务处《2024年选课通知》 https://example.edu.cn/notice/123456789",
+  ].join("\n");
+  const out = compactBenchAnswer(rich);
+  assert.match(out, /\n\n\| 字段 \| 数值 \|\n\| --- \| --- \|/);
+  assert.match(out, /\| 时间 \| 2024-09-01 \|/);
+  assert.match(out, /无法确认是否包含补考安排。/);
+  assert.equal(out.includes("来源：教务处"), false);
+
+  const fields = "结论：A\n发布时间：2024-09-01\n来源：官网";
+  assert.equal(compactBenchAnswer(fields), fields, "短来源字段本身可能是答案，不应误删");
+});
+
+test("compactBenchAnswer：超长单段说明压缩时保留 hedge 字段与带数字结论", () => {
+  const long =
+    "结论：申报截止时间是2024年9月30日。" +
+    "背景说明".repeat(80) +
+    "。无法确认该日期是否包含补赛安排。最终名额为 42 个。";
+  const out = compactBenchAnswer(long);
+  assert.ok(out.length < long.length);
+  assert.match(out, /2024年9月30日/);
+  assert.match(out, /无法确认该日期是否包含补赛安排/);
+  assert.match(out, /42/);
+});
+
+test("capFetchPerHost：批量 urls 含 deny 站点时整批不出网并抑制 trace 记录", async () => {
+  let calls = 0;
+  const inner = {
+    name: "web_fetch",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    async run() {
+      calls += 1;
+      return { content: "should not run" };
+    },
+  };
+  const capped = capFetchPerHost(inner, 8, ["zhihu.com"]);
+  const res = await capped.run(
+    { urls: ["https://example.com/a", "https://zhuanlan.zhihu.com/p/1"] },
+    { scope: {}, logger: () => {} } as never,
+  );
+  assert.equal(calls, 0);
+  assert.equal(res.suppressTrace, true);
+  const payload = JSON.parse(res.content) as { skipped?: boolean; blocked?: Array<{ host: string }> };
+  assert.equal(payload.skipped, true);
+  assert.equal(payload.blocked?.[0]?.host, "zhuanlan.zhihu.com");
+
+  const searchRes = await capped.run(
+    { url: "https://www.baidu.com/s?wd=test" },
+    { scope: {}, logger: () => {} } as never,
+  );
+  assert.equal(calls, 0);
+  assert.equal(searchRes.suppressTrace, true);
+  assert.match(searchRes.content, /搜索引擎结果页/);
+});
+
+test("capFetchPerHost：内部批量/翻页的每次出网都逐请求记账并拦截越界主机", async () => {
+  const fetched: string[] = [];
+  const fakeFetch = (async (url: string | URL) => {
+    fetched.push(String(url));
+    return new Response("ok", { status: 200 });
+  }) as typeof fetch;
+  const inner = {
+    name: "web_list",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    async run(input: Record<string, unknown>, ctx: { fetch?: typeof fetch }) {
+      for (const u of input.pages as string[]) {
+        await ctx.fetch!(u);
+      }
+      return { content: "done" };
+    },
+  };
+  const capped = capFetchPerHost(inner, 2, ["zhihu.com"]);
+  await assert.rejects(
+    async () => {
+      await capped.run(
+        { pages: ["https://a.example/1", "https://a.example/2", "https://zhuanlan.zhihu.com/3"] },
+        { scope: {}, logger: () => {}, fetch: fakeFetch } as never,
+      );
+    },
+    /scope/,
+  );
+  assert.equal(fetched.length, 2);
+  assert.ok(fetched.every((u) => u.startsWith("https://a.example/")));
+
+  await assert.rejects(
+    async () => {
+      await capped.run(
+        { pages: ["https://a.example/4"] },
+        { scope: {}, logger: () => {}, fetch: fakeFetch } as never,
+      );
+    },
+    /上限/,
+  );
+  assert.equal(fetched.length, 2);
+});
+
+test("Scope deniedHosts：按后缀标签边界拦截，render 允许时显式放行", () => {
+  const scope = new Scope({ deniedHosts: ["zhihu.com"] });
+  assert.equal(scope.isDeniedHost("zhihu.com"), true);
+  assert.equal(scope.isDeniedHost("www.zhihu.com"), true);
+  assert.equal(scope.isDeniedHost("notzhihu.com"), false);
+  assert.equal(scope.canFetchUrl("https://zhuanlan.zhihu.com/p/1").allowed, false);
+  assert.equal(scope.canFetchUrl("https://zhuanlan.zhihu.com/p/1", { allowDenied: true }).allowed, true);
+});
+
+test("capSearchQueries：多查询按实际查询条数扣预算，超出剩余额度直接跳过", async () => {
+  let calls = 0;
+  const inner = {
+    name: "web_search",
+    description: "",
+    parameters: { type: "object" as const, properties: {} },
+    async run() {
+      calls += 1;
+      return { content: "ok" };
+    },
+  };
+  const capped = capSearchQueries(inner, 4);
+  const ctx = { scope: {}, logger: () => {} } as never;
+  await capped.run({ queries: ["a", "b", "c"] }, ctx);
+  assert.equal(calls, 1);
+  const blocked = await capped.run({ queries: ["a", "b"] }, ctx);
+  assert.equal(calls, 1);
+  assert.match(blocked.content, /只剩 1 个/);
+  await capped.run({ query: "d" }, ctx);
+  assert.equal(calls, 2);
+  const exhausted = await capped.run({ query: "e" }, ctx);
+  assert.equal(calls, 2);
+  assert.match(exhausted.content, /已用完/);
+});
+
+test("web_search：多查询合并保留每个查询的 answer", async () => {
+  clearSearchCache();
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    const query = JSON.parse(String(init?.body ?? "{}")).query as string;
+    const ans = query.startsWith("甲") ? "甲答案 11" : "乙答案 22";
+    return new Response(
+      JSON.stringify({
+        answer: ans,
+        results: [{ title: `标题-${query}`, url: `https://r.test/${encodeURIComponent(query)}`, content: "摘要内容" }],
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+  const tool = createWebSearchTool({ provider: "tavily", apiKeys: ["k"], fetchImpl, cache: false });
+  const ctx = { scope: new Scope(), sessionId: "s", logger: () => {} };
+  const res = await tool.run({ queries: ["甲 查询", "乙 查询"] }, ctx);
+  const payload = JSON.parse(res.content) as { answer?: string; count?: number };
+  assert.equal(payload.count, 2);
+  assert.match(payload.answer ?? "", /\[甲 查询\] 甲答案 11/);
+  assert.match(payload.answer ?? "", /\[乙 查询\] 乙答案 22/);
+  clearSearchCache();
+});
+
+test("web_search：显式 cache:true 时同 query 第二次命中缓存不再请求", async () => {
+  clearSearchCache();
+  let calls = 0;
+  const fetchImpl = (async () => {
+    calls += 1;
+    return new Response(
+      JSON.stringify({ results: [{ title: "R", url: "https://cache.test/a", content: "内容" }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+  const tool = createWebSearchTool({ provider: "tavily", apiKeys: ["k"], fetchImpl, cache: true });
+  const ctx = { scope: new Scope(), sessionId: "s", logger: () => {} };
+  const first = await tool.run({ query: "缓存测试唯一查询" }, ctx);
+  const second = await tool.run({ query: "缓存测试唯一查询" }, ctx);
+  assert.equal(calls, 1);
+  assert.equal(second.content, first.content);
+  clearSearchCache();
+});
+
+test("web_list：Scope deniedHosts 拦截起始页与重定向后的禁用主机", async () => {
+  const scope = new Scope({ deniedHosts: ["zhihu.com"] });
+  let calls = 0;
+  const fakeFetch = (async () => {
+    calls += 1;
+    return new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+  }) as unknown as typeof fetch;
+  const blocked = await createWebListTool().run(
+    { url: "https://www.zhihu.com/column/list" },
+    { scope, fetch: fakeFetch, logger: () => {} } as never,
+  );
+  assert.equal(blocked.isError, true);
+  assert.equal(calls, 0);
+
+  const redirectFetch = (async () => {
+    calls += 1;
+    const r = new Response("<html></html>", { status: 200, headers: { "content-type": "text/html" } });
+    Object.defineProperty(r, "url", { value: "https://www.zhihu.com/column/list" });
+    return r;
+  }) as unknown as typeof fetch;
+  const redirected = await createWebListTool().run(
+    { url: "https://example.edu.cn/notice/list.htm" },
+    { scope, fetch: redirectFetch, logger: () => {} } as never,
+  );
+  assert.equal(redirected.isError, true);
+  const payload = JSON.parse(redirected.content) as { error?: string };
+  assert.match(payload.error ?? "", /不允许访问/);
 });
