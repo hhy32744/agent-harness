@@ -18,6 +18,7 @@ import {
   newRenderState,
   parseTavilyJson,
   parseBingRss,
+  parseToutiaoHtml,
   createWebSearchTool,
   clearSearchCache,
   ScriptedLLM,
@@ -446,6 +447,51 @@ test("web_search：queries 数组一次并行多查询并去重合并", async ()
   const empty = await tool.run({}, ctx);
   assert.equal(empty.isError, true);
   assert.match(empty.content, /query 或 queries/);
+});
+
+test("web_search：toutiao 解析跳转链接、cr-params 与摘要", () => {
+  const inner = `https://article.zlink.toutiao.com/J4dQM?alert=0&h5_url=${encodeURIComponent("https://www.example.edu.cn/hgxq/index.htm")}`;
+  const cr1 = JSON.stringify({ title: "示例大学 湖光校区", url: `/search/jump?aid=1455&url=${encodeURIComponent(inner)}` })
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;");
+  const cr2 = JSON.stringify({ title: "第二条结果", url: "https://news.example.org/a?utm_source=x" })
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;");
+  const html = `<html><body>
+    <div class="result-content" cr-params="${cr1}"><div class="aiAbstract">湖光校区在湛江麻章区，邮编 524048</div></div>
+    <div class="result-content" cr-params="${cr2}"><div class="summary">第二条摘要 内容</div></div>
+  </body></html>`;
+  const hits = parseToutiaoHtml(html, 5);
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0]!.title, "示例大学 湖光校区");
+  assert.equal(hits[0]!.url, "https://www.example.edu.cn/hgxq/index.htm");
+  assert.match(hits[0]!.snippet, /湛江麻章区/);
+  assert.equal(hits[1]!.url, "https://news.example.org/a?utm_source=x");
+});
+
+test("web_search：显式指定 provider=toutiao 走头条移动搜索端点并解析", async () => {
+  clearSearchCache();
+  const seen: string[] = [];
+  const inner = `https://article.zlink.toutiao.com/x?h5_url=${encodeURIComponent("https://www.example.edu.cn/a.htm")}`;
+  const cr = JSON.stringify({ title: "搜索结果标题", url: `/search/jump?url=${encodeURIComponent(inner)}` })
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;");
+  const html = `<div class="result-content" cr-params="${cr}"><div class="summary">摘要里的关键数字 42</div></div>`;
+  const fakeFetch = (async (url: string | URL) => {
+    seen.push(String(url));
+    return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+  }) as typeof fetch;
+  const tool = createWebSearchTool({ fetchImpl: fakeFetch, deepPages: [] });
+  const res = await tool.run(
+    { query: "示例大学 湖光校区", provider: "toutiao" },
+    { scope: new Scope(), sessionId: "t", logger: () => {} },
+  );
+  const payload = JSON.parse(res.content) as { results: Array<{ title: string; url: string; snippet: string }> };
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!, /so\.toutiao\.com\/search\?keyword=/);
+  assert.equal(payload.results[0]!.title, "搜索结果标题");
+  assert.equal(payload.results[0]!.url, "https://www.example.edu.cn/a.htm");
+  assert.match(payload.results[0]!.snippet, /42/);
 });
 
 // ===== Tavily =====

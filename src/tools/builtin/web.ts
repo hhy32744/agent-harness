@@ -7,7 +7,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import type { ToolDefinition } from "../types";
 import type { ContentPart } from "../../types";
-import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks, htmlToText } from "./html";
+import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks, htmlToText, selectFocusExcerpt } from "./html";
 import { readNumber as num, readString as str, stripTags } from "./params";
 import { analyzeLineChartPng } from "./chart-pixels";
 import {
@@ -449,6 +449,7 @@ function pageResponse(
     raw?: boolean;
     maxRawBytes?: number;
     cached?: boolean;
+    focus?: string;
   } = {},
 ): Record<string, unknown> {
   const raw = opts.raw === true && typeof page.rawHtml === "string";
@@ -468,9 +469,18 @@ function pageResponse(
     };
   }
   const limit = Math.min(opts.maxTextChars ?? DEFAULT_TEXT_CHARS, MAX_TEXT_CHARS);
-  const returned = page.text.slice(0, limit);
+  const focus = opts.focus?.trim();
+  let returned = page.text.slice(0, limit);
+  let focused = false;
+  if (focus && page.text.length > limit) {
+    const picked = selectFocusExcerpt(page.text, focus, limit);
+    if (picked.excerpted) {
+      returned = picked.text;
+      focused = true;
+    }
+  }
   const clipped = returned.length < page.text.length;
-  const nextOffset = clipped ? returned.length : undefined;
+  const nextOffset = clipped && !focused ? returned.length : undefined;
   return {
     url: page.finalUrl,
     status: page.status,
@@ -481,8 +491,17 @@ function pageResponse(
     returnedChars: returned.length,
     truncated: clipped,
     via: opts.cached ? "cache" : page.via,
-    ...(opts.cached ? { cached: true, hint: "该 URL 本题已抓取过，直接复用缓存，没有重复出网。" } : {}),
-    ...(clipped
+    ...(opts.cached ? { cached: true } : {}),
+    ...(focused
+      ? {
+          excerpted: true,
+          focus,
+          hint: `已按「${focus}」节选最相关段落（返回 ${returned.length}/${page.totalChars} 字符）；如需按顺序读全文，可省略 focus 重新 web_fetch，或调用 web_read(url="${page.finalUrl}", offset=0, limit=6000)。`,
+        }
+      : opts.cached
+        ? { hint: "该 URL 本题已抓取过，直接复用缓存，没有重复出网。" }
+        : {}),
+    ...(clipped && !focused
       ? {
           nextOffset,
           readHint: `内容较长，先返回前 ${returned.length} 字符；请用 web_read(url="${page.finalUrl}", offset=${nextOffset}, limit=6000) 继续读取缓存全文，无需重新抓取。`,
@@ -503,6 +522,7 @@ function markdownResponse(
   text: string,
   via: string,
   maxTextChars: number,
+  focus?: string,
 ): { payload: Record<string, unknown>; page: CachedPage } {
   const charLimit = Math.min(maxTextChars, MAX_TEXT_CHARS);
   const statSnippets = extractStatSnippets(text);
@@ -521,7 +541,7 @@ function markdownResponse(
     via,
     fetchedAt: Date.now(),
   };
-  return { payload: pageResponse(page, { maxTextChars: charLimit }), page };
+  return { payload: pageResponse(page, { maxTextChars: charLimit, focus }), page };
 }
 
 function cacheableFailureStatus(status: number): boolean {
@@ -548,7 +568,7 @@ function cachedFailureResponse(cache: PageCache, rawUrl: string): { content: str
 }
 
 export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefinition {
-  return {
+  const tool: ToolDefinition = {
     name: "web_fetch",
     // 单独放宽抓取超时（默认 15s → 30s）：覆盖直接抓取 + 渲染兜底。
     timeoutMs: 30_000,
@@ -556,15 +576,26 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       "抓取一个 http/https 页面，默认返回**正文纯文本**（去掉脚本/样式/导航），JSON：{url,status,contentType,bytes,chars,totalChars,truncated,text}。" +
       "长页面会返回 nextOffset 提示，可用 web_read(offset,limit) 继续读取同一 URL 的缓存全文，无需重新抓取。" +
       "同页含数据表格/分页链接时还会附带 tables（Markdown）与 pagination。" +
+      "多个候选 URL 需要在同一步并行预读时，可传 urls 字符串数组（最多 5 个，各页自动分配输出预算）；" +
+      "长文只关心某几个关键词/字段时传 focus（如人名、指标、日期），会按相关度节选最匹配的段落窗口，避免整页灌入上下文。" +
       "相同 URL 本题内会复用缓存，不重复出网。需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
       "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string", description: "绝对 URL，例如 https://example.com/" },
+        url: { type: "string", description: "绝对 URL，例如 https://example.com/；与 urls 二选一" },
+        urls: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：一次并行抓取最多 5 个 URL（适合批量打开候选页/列表详情页），返回 pages 数组；与 url 二选一",
+        },
+        focus: {
+          type: "string",
+          description: "可选：只关心页面里的某些关键词/字段（人名、数字指标、日期、列名等），长页面会按相关度节选段落；短页面不受影响",
+        },
         maxBytes: {
           type: "number",
-          description: "回填给模型的最大长度：text 模式按字符计（默认 12000，上限 80000），raw 模式按字节计（默认 524288）",
+          description: "回填给模型的最大长度：text 模式按字符计（默认 12000，上限 80000；批量抓取时每页自动限制在约 1500~5500 字符），raw 模式按字节计（默认 524288）",
         },
         raw: { type: "boolean", description: "true 时返回原始 HTML，默认 false 返回正文纯文本" },
         render: {
@@ -573,15 +604,87 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
             "true 时优先用无头浏览器/阅读服务渲染页面并返回 Markdown（适合需要 JS 渲染的页面，或直接抓取失败/被拦截的站点）；渲染失败会继续尝试直连",
         },
       },
-      required: ["url"],
+      required: [],
       additionalProperties: false,
     },
     async run(input, ctx) {
+      if (Array.isArray(input.urls)) {
+        const seen = new Set<string>();
+        const urls: string[] = [];
+        for (const item of input.urls) {
+          if (typeof item !== "string") continue;
+          const u = item.trim();
+          if (!u || seen.has(u)) continue;
+          seen.add(u);
+          urls.push(u);
+          if (urls.length >= 5) break;
+        }
+        if (urls.length === 0) {
+          return {
+            content: JSON.stringify({ error: "urls 需要至少一个非空 URL 字符串（最多 5 个URL）。" }),
+            isError: true,
+          };
+        }
+        const focus = typeof input.focus === "string" ? input.focus.trim() : undefined;
+        const requestedMax = num(input, "maxBytes", 0);
+        const sharedBudget = 11_000;
+        const perPage =
+          requestedMax > 0
+            ? Math.min(requestedMax, Math.floor(sharedBudget / urls.length))
+            : Math.max(1_200, Math.floor((sharedBudget - 300 * urls.length) / urls.length));
+        const results = await Promise.all(
+          urls.map(async (u) => {
+            try {
+              const one = await tool.run(
+                {
+                  url: u,
+                  maxBytes: perPage,
+                  ...(focus ? { focus } : {}),
+                  ...(input.render === true ? { render: true } : {}),
+                },
+                ctx,
+              );
+              let payload: Record<string, unknown>;
+              try {
+                const parsed: unknown = JSON.parse(one.content);
+                payload =
+                  parsed && typeof parsed === "object" && !Array.isArray(parsed)
+                    ? (parsed as Record<string, unknown>)
+                    : { text: one.content };
+              } catch {
+                payload = { text: one.content };
+              }
+              return { url: u, ok: !one.isError, ...payload };
+            } catch (err) {
+              return {
+                url: u,
+                ok: false,
+                error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
+              };
+            }
+          }),
+        );
+        const failed = results.filter((r) => r.ok === false).length;
+        return {
+          content: JSON.stringify({
+            count: results.length,
+            failed,
+            perPageChars: perPage,
+            pages: results,
+            hint:
+              failed > 0
+                ? "有页面抓取失败：按页面里的 hint 换来源或改用搜索摘要，不要重复抓同一失败 URL；其余页面正文可直接使用，长文可用 web_read(url, offset, limit) 顺序读全文。"
+                : "批量抓取完成：每页正文已按预算裁剪，长文可用 web_read(url, offset, limit) 读全文，或用单页 web_fetch(url, focus) 精读特定字段；链接/分页/表格字段随各页附带。",
+          }),
+          isError: false,
+        };
+      }
       const rawUrl = str(input, "url");
       const verdict = ctx.scope.canFetchUrl(rawUrl);
       if (!verdict.allowed) return { content: `[scope] ${verdict.reason}`, isError: true };
 
       const limit = Math.min(num(input, "maxBytes", MAX_BYTES), MAX_BYTES);
+      const focus = typeof input.focus === "string" && input.focus.trim() ? input.focus.trim() : undefined;
       const started = Date.now();
       const rawRequested = wantsRaw(input);
 
@@ -593,6 +696,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           raw: rawRequested,
           maxRawBytes: limit,
           cached: true,
+          focus,
         });
         ctx.logger("fetch.cache_hit", { url: cached.page.finalUrl, chars: cached.page.totalChars });
         return { content: JSON.stringify(payload), isError: false };
@@ -621,7 +725,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       }
 
       const respondRendered = (result: { text: string; via: "render" | "jina" }): { content: string; isError: false } => {
-        const built = markdownResponse(rawUrl, rawUrl, result.text, result.via, limit);
+        const built = markdownResponse(rawUrl, rawUrl, result.text, result.via, limit, focus);
         cache.set(rawUrl, built.page);
         return { content: JSON.stringify(built.payload), isError: false };
       };
@@ -697,7 +801,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         if (shouldRender) {
           const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
           if (rendered) {
-            const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit);
+            const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);
             cache.set(rawUrl, built.page);
             return { content: JSON.stringify(built.payload), isError: false };
           }
@@ -757,7 +861,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           ms: Date.now() - started,
         });
         return {
-          content: JSON.stringify(pageResponse(page, { maxTextChars: limit })),
+          content: JSON.stringify(pageResponse(page, { maxTextChars: limit, focus })),
           isError: false,
         };
       }
@@ -770,7 +874,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
         const rendered = await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, { waitFor: 1500 });
         if (rendered) {
-          const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit);
+          const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);
           cache.set(rawUrl, built.page);
           return { content: JSON.stringify(built.payload), isError: false };
         }
@@ -845,6 +949,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       };
     },
   };
+  return tool;
 }
 
 export const fetchUrlTool: ToolDefinition = createFetchUrlTool();

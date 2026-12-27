@@ -127,6 +127,104 @@ export function extractPaginationLinks(
   return out;
 }
 
+/**
+ * 按 focus 关键词从长正文里节选最相关的段落窗口。
+ *
+ * 通用文本处理：不认识具体题目，只做词元命中、数字/标题加权，再把选中的窗口
+ * 按原文顺序拼回，适合在长报告/公告里快速定位答案而不必整页灌入上下文。
+ */
+export function selectFocusExcerpt(
+  text: string,
+  focus: string,
+  maxChars: number,
+): { text: string; excerpted: boolean } {
+  const normalized = text.replace(/\r\n?/g, "\n").trim();
+  if (!focus.trim() || maxChars <= 0 || normalized.length <= maxChars) {
+    return { text: normalized.slice(0, Math.max(0, maxChars)), excerpted: false };
+  }
+  const lowerFocus = focus.toLowerCase().trim();
+  const rawTerms = lowerFocus
+    .split(/[\s,，、;；:：()（）[\]【】"'“”‘’/\\|+]+/)
+    .filter((t) => t.length >= 2);
+  const terms = new Map<string, number>();
+  for (const t of rawTerms) {
+    terms.set(t, Math.max(terms.get(t) ?? 0, 3));
+    // 中文长词补二元词元，容忍轻微语序/虚词差异
+    if (/[\u3400-\u9fff]/.test(t) && t.length >= 4) {
+      for (let i = 0; i < t.length - 1; i += 1) {
+        const bg = t.slice(i, i + 2);
+        if (/^[\u3400-\u9fff]{2}$/.test(bg)) terms.set(bg, Math.max(terms.get(bg) ?? 0, 1));
+      }
+    }
+  }
+  if (lowerFocus.length >= 2 && !rawTerms.includes(lowerFocus)) terms.set(lowerFocus, 4);
+
+  // 先按空行切大块；大块继续按行/句号切到 ~450 字符，保留表格行和列表项完整性
+  const blocks: string[] = [];
+  for (const para of normalized.split(/\n{2,}/)) {
+    const p = para.trim();
+    if (!p) continue;
+    if (p.length <= 520) {
+      blocks.push(p);
+      continue;
+    }
+    const parts = p.split(/(?<=[\n。！？!?；;])/);
+    let buf = "";
+    for (const part of parts) {
+      if (buf && buf.length + part.length > 460) {
+        blocks.push(buf.trim());
+        buf = "";
+      }
+      buf += part;
+    }
+    if (buf.trim()) blocks.push(buf.trim());
+  }
+
+  const scoreBlock = (block: string): number => {
+    const lower = block.toLowerCase();
+    let score = 0;
+    for (const [term, weight] of terms) {
+      if (lower.includes(term)) score += weight;
+    }
+    if (/\d/.test(block)) score += 0.5;
+    if (/^(\s*(?:#{1,6}\s|[-*•]\s|\d+[.)、]\s*))/.test(block)) score += 0.25;
+    return score;
+  };
+  const scored = blocks.map((block, index) => ({ block, index, score: scoreBlock(block) }));
+  const candidates = scored
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.index - b.index);
+  if (candidates.length === 0) {
+    return { text: normalized.slice(0, maxChars), excerpted: false };
+  }
+
+  const marker = `\n…（按检索重点节选，原文共 ${normalized.length} 字符）`;
+  const budget = Math.max(120, maxChars - marker.length);
+  const picked: typeof scored = [];
+  let used = 0;
+  // 首段若很短，保留作标题/口径上下文
+  if (blocks[0] && blocks[0].length <= 180) {
+    picked.push(scored[0]!);
+    used += blocks[0].length + 3;
+  }
+  for (const item of candidates) {
+    if (picked.some((p) => p.index === item.index)) continue;
+    const cost = item.block.length + 3;
+    if (used + cost > budget) continue;
+    picked.push(item);
+    used += cost;
+    if (used >= budget) break;
+  }
+  if (picked.length === 0) {
+    picked.push(candidates[0]!);
+  }
+  picked.sort((a, b) => a.index - b.index);
+  let out = picked.map((p) => p.block).join("\n…\n").slice(0, Math.max(0, budget)).trimEnd();
+  out += marker;
+  if (out.length > maxChars) out = out.slice(0, maxChars);
+  return { text: out, excerpted: true };
+}
+
 export function htmlToText(html: string): string {
   const cleaned = html
     .replace(/<!--[\s\S]*?-->/g, " ")

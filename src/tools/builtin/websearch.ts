@@ -116,6 +116,8 @@ export const FIRECRAWL_ENDPOINT = "https://api.firecrawl.dev/v2/search";
 export const SHENMA_ENDPOINT = "https://m.sm.cn/s";
 /** 夸克搜索（阿里）：与神马同一套模板（`sc_structure_template_normal`），共用一个解析器 */
 export const QUARK_ENDPOINT = "https://quark.sm.cn/s";
+/** 头条搜索移动页：中文热梗、新闻、新事件与短视频页面覆盖较新鲜，作为低置信时的补充召回 */
+export const TOUTIAO_ENDPOINT = "https://so.toutiao.com/search";
 
 /**
  * 阿里系（神马 / 夸克）的拦截特征。
@@ -138,7 +140,7 @@ const BROWSER_UA =
 const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
-export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "duckduckgo" | "tavily" | "firecrawl" | "custom";
+export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "toutiao" | "duckduckgo" | "tavily" | "firecrawl" | "custom";
 
 export interface SearchHit {
   title: string;
@@ -379,6 +381,119 @@ export function parseSoMobileHtml(html: string, limit = 5): SearchHit[] {
     const snippet =
       /<p[^>]*class="[^"]*\bg-main\b[^"]*\bsummary\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i.exec(block)?.[1] ?? "";
     hits.push({ title, url, snippet: stripInlineTags(snippet) });
+  }
+  return hits;
+}
+
+/**
+ * 头条结果链接通常套两层跳转：/search/jump?url=article.zlink.toutiao.com/...?h5_url=真实地址。
+ * 这里纯解码还原真实地址，失败时原样返回，不影响其它字段。
+ */
+function unwrapToutiaoUrl(raw: string): string {
+  const decoded = decodeEntities(raw).trim();
+  if (!decoded) return "";
+  try {
+    let candidate = new URL(decoded, "https://so.toutiao.com").href;
+    const takeH5 = (u: URL): string | undefined => {
+      const h5 = u.searchParams.get("h5_url") ?? u.searchParams.get("url");
+      if (!h5) return undefined;
+      let value = h5;
+      try {
+        if (!/^https?:/i.test(value)) value = decodeURIComponent(value);
+      } catch {
+        // 保留原值
+      }
+      return value;
+    };
+    const outer = new URL(candidate);
+    let inner = outer;
+    if (/(^|\.)so\.toutiao\.com$/i.test(outer.hostname) || outer.pathname.startsWith("/search/jump")) {
+      const outerTarget = outer.searchParams.get("url") ?? outer.searchParams.get("h5_url");
+      if (outerTarget) {
+        let str = outerTarget;
+        try {
+          if (!/^https?:/i.test(str)) str = decodeURIComponent(str);
+        } catch {
+          // 保留原值
+        }
+        inner = new URL(str, "https://so.toutiao.com");
+        candidate = inner.href;
+      }
+    }
+    const h5 = takeH5(inner);
+    if (h5) candidate = h5;
+    const finalUrl = new URL(candidate);
+    if (finalUrl.protocol !== "http:" && finalUrl.protocol !== "https:") return "";
+    finalUrl.hash = "";
+    return cleanUrl(finalUrl.href) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 解析头条移动搜索结果页（so.toutiao.com/search?keyword=...&pd=synthesis）。
+ * 每个结果卡是 <div class="result-content">，卡片的 cr-params 属性里带 HTML 转义的
+ * JSON（title/url）；URL 需剥掉 /search/jump 与 article.zlink 两层跳转。
+ */
+export function parseToutiaoHtml(html: string, limit = 5): SearchHit[] {
+  const cleanHtml = html.replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
+  const blockRe = /<div[^>]*class="[^"]*\bresult-content\b[^"]*"[^>]*>/gi;
+  const marks: Array<{ at: number; head: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(cleanHtml)) !== null) marks.push({ at: m.index, head: m[0] });
+
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < marks.length && hits.length < limit; i += 1) {
+    const from = marks[i]!.at;
+    const to = i + 1 < marks.length ? marks[i + 1]!.at : Math.min(cleanHtml.length, from + 12_000);
+    const block = cleanHtml.slice(from, to);
+
+    let title = "";
+    let url = "";
+    const crParams = /cr-params="([^"]*)"/i.exec(marks[i]!.head)?.[1];
+    if (crParams) {
+      try {
+        const meta = JSON.parse(decodeEntities(crParams)) as { title?: unknown; url?: unknown };
+        title = stripInlineTags(String(meta.title ?? ""));
+        url = unwrapToutiaoUrl(String(meta.url ?? ""));
+      } catch {
+        // 退回到块内锚点解析
+      }
+    }
+
+    if (!title || !url) {
+      const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi;
+      let am: RegExpExecArray | null;
+      while ((am = anchorRe.exec(block)) !== null) {
+        const attrs = am[1] ?? "";
+        const href = /href\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+        const rawHref = decodeEntities(href?.[1] ?? href?.[2] ?? "");
+        const candidateText = stripInlineTags(am[2] ?? "");
+        if (!rawHref || !candidateText) continue;
+        const candidateUrl = unwrapToutiaoUrl(rawHref);
+        if (!candidateUrl) continue;
+        if (/(^|\.)(so\.toutiao\.com|zlink\.toutiao\.com)$/i.test(safeHost(candidateUrl) ?? "")) continue;
+        if (!title) title = candidateText.slice(0, 120);
+        if (!url) url = candidateUrl;
+        if (title && url) break;
+      }
+    }
+    if (!title || !url) continue;
+    if (!/^https?:\/\//i.test(url)) continue;
+    const host = safeHost(url) ?? "";
+    if (/(^|\.)(so\.toutiao\.com|zlink\.toutiao\.com)$/i.test(host)) continue;
+    if (seen.has(url)) continue;
+
+    const summaryRaw =
+      /<div[^>]*class="[^"]*(?:\baiAbstract\b|\bl-natural_summary\b|\bsummary\b)[^"]*"[^>]*>([\s\S]*?)<\/div\s*>/i.exec(block)?.[1] ??
+      block;
+    let snippet = stripInlineTags(summaryRaw);
+    if (title && snippet.startsWith(title)) snippet = snippet.slice(title.length).trim();
+    snippet = snippet.replace(new RegExp(title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g"), " ").replace(/\s+/g, " ").trim().slice(0, 320);
+    seen.add(url);
+    hits.push({ title: title.slice(0, 160), url, snippet });
   }
   return hits;
 }
@@ -952,6 +1067,16 @@ function planFor(provider: SearchProvider, options: {
           blockedBy: /百度安全验证|<title>[^<]*验证/,
         },
       };
+    case "toutiao":
+      return {
+        provider,
+        endpoint: TOUTIAO_ENDPOINT,
+        method: "GET",
+        url: (q) => `${TOUTIAO_ENDPOINT}?keyword=${encodeURIComponent(q)}&pd=synthesis`,
+        headers: { ...mobile, referer: "https://so.toutiao.com/" },
+        parse: options.parse ?? parseToutiaoHtml,
+        blockedBy: /人机验证|安全验证|访问异常|验证码/,
+      };
     case "duckduckgo":
       return {
         provider,
@@ -1014,6 +1139,7 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
   if (v === "quark" || v === "kk" || v === "quark.sm.cn" || v === "夸克") return "quark";
   if (v === "bing" || v === "cnbing") return "bing";
   if (v === "baidu") return "baidu";
+  if (v === "toutiao" || v === "头条" || v === "头条搜索" || v === "tt") return "toutiao";
   if (v === "ddg" || v === "duckduckgo" || v === "duck") return "duckduckgo";
   if (v === "tavily") return "tavily";
   if (v === "firecrawl" || v === "fc") return "firecrawl";
@@ -1638,7 +1764,8 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       "用关键词搜索网页，返回 JSON：{query,provider,count,results:[{title,url,snippet}],lowConfidence?}。" +
       "支持一次传 `queries` 数组（最多 4 个互补检索角度），一次调用并行搜索并去重合并，更适合盘全名单/多要点问题；单个 query 时行为不变。" +
       "默认并行查询多个引擎（中文 baidu/quark/bing，英文 bing），按「标题命中 + 跨引擎共识 + 域名权威」综合排序并去重，同站最多 2 条；" +
-      "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮。" +
+      "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮，并补充头条搜索做低置信召回。" +
+      "若中文热梗、新闻或新事件在主引擎里反复查不到，也可显式用 provider=toutiao 换一路结果。" +
       "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
       "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
     parameters: {
@@ -1658,14 +1785,15 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             ...(DISABLE_SO ? [] : ["so"]),
             "bing",
             "baidu",
+            "toutiao",
             "duckduckgo",
             ...(ALLOW_FIRECRAWL_PROVIDER ? ["firecrawl"] : []),
           ],
           description: ALLOW_FIRECRAWL_PROVIDER
-            ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
+            ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
             : DISABLE_SO
-              ? "搜索后端，默认 auto；中文问题用 baidu，英文技术资料用 bing"
-              : "搜索后端，默认 auto；中文冷门问题用 so（360）或 baidu，英文技术资料用 bing",
+              ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing"
+              : "搜索后端，默认 auto；中文冷门问题用 so（360）/baidu/toutiao，英文技术资料用 bing",
         },
       },
       required: [],
@@ -1933,6 +2061,16 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         const retryChain = chain
           .filter((p) => p !== "custom" && !(p === "tavily" && tavilyBlocked))
           .slice(0, 2);
+        // 低置信的中文查询再补一家头条：只作为补充召回，不进常规融合链，避免正常题候选膨胀。
+        if (
+          requested === "auto" &&
+          hasCjk(query) &&
+          !/\bsite:/i.test(query) &&
+          !retryChain.includes("toutiao") &&
+          !blockedEngines.has("toutiao")
+        ) {
+          retryChain.push("toutiao");
+        }
         if (retryChain.length > 0) {
           const retries = await Promise.all(
             retryChain.map((name) =>

@@ -365,6 +365,90 @@ test("web_fetch 同 URL 复用缓存，web_read 可按 offset 分段读取全文
   assert.equal(miss.isError, true);
 });
 
+test("web_fetch focus 从长文按关键词节选相关段落，并保留全文缓存供 web_read", async () => {
+  const cache = new PageCache();
+  const fetchTool = createFetchUrlTool(cache);
+  const readTool = createWebReadTool(cache);
+  const scope = new Scope({ allowedTools: ["web_fetch", "web_read"] });
+  const htmlBody = [
+    "<html><body>",
+    `<p>开头背景${"甲".repeat(120)}</p>`,
+    `<p>${"乙".repeat(420)}无关段落</p>`,
+    `<p>2025年关键指标为 42.7%，同比增长 8.3%。${"丙".repeat(80)}</p>`,
+    `<p>${"丁".repeat(420)}结尾段落</p>`,
+    "</body></html>",
+  ].join("\n\n");
+  const stub = (async () => new Response(htmlBody, {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  })) as unknown as typeof fetch;
+  const ctx = { scope, sessionId: "s", logger: () => {}, fetch: stub };
+
+  const res = await fetchTool.run(
+    { url: "https://example.org/focus", maxBytes: 260, focus: "关键指标 42.7%" },
+    ctx,
+  );
+  const payload = JSON.parse(res.content) as {
+    excerpted?: boolean;
+    text: string;
+    returnedChars: number;
+    truncated: boolean;
+    nextOffset?: number;
+    hint?: string;
+  };
+  assert.equal(payload.excerpted, true);
+  assert.match(payload.text, /42\.7%/);
+  assert.equal(payload.truncated, true);
+  assert.equal(payload.nextOffset, undefined, "focus 节选不应给连续 nextOffset");
+  assert.equal(typeof payload.hint, "string");
+  assert.ok(payload.text.length <= 260);
+  assert.equal(payload.returnedChars, payload.text.length);
+
+  const read = await readTool.run({ url: "https://example.org/focus", offset: 0, limit: 5000 }, ctx);
+  const full = JSON.parse(read.content) as { text: string };
+  assert.match(full.text, /结尾段落/, "全文缓存应完整保留，可按顺序 web_read");
+});
+
+test("web_fetch urls 批量并行抓取、去重并分配预算", async () => {
+  const fetchTool = createFetchUrlTool(new PageCache());
+  const scope = new Scope({ allowedTools: ["web_fetch"] });
+  const calls: string[] = [];
+  const stub = (async (url: string | URL) => {
+    const u = String(url);
+    calls.push(u);
+    const isA = u.endsWith("/a");
+    return new Response(`<html><body><p>${isA ? "A页目标指标 100" : "B页目标指标 200"}</p></body></html>`, {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }) as unknown as typeof fetch;
+  const ctx = { scope, sessionId: "s", logger: () => {}, fetch: stub };
+
+  const res = await fetchTool.run(
+    {
+      urls: ["https://example.org/a", "https://example.org/b", "https://example.org/a"],
+      focus: "目标指标",
+    },
+    ctx,
+  );
+  const payload = JSON.parse(res.content) as {
+    count: number;
+    failed: number;
+    pages: Array<{ url: string; ok: boolean; text?: string }>;
+  };
+  assert.equal(calls.length, 2, "重复 URL 应去重只抓一次");
+  assert.equal(payload.count, 2);
+  assert.equal(payload.failed, 0);
+  assert.equal(payload.pages.length, 2);
+  assert.equal(payload.pages[0]!.ok, true);
+  assert.match(payload.pages[0]!.text ?? "", /100/);
+  assert.match(payload.pages[1]!.text ?? "", /200/);
+
+  const empty = await fetchTool.run({ urls: [] }, ctx);
+  assert.equal(empty.isError, true);
+  assert.match(empty.content, /urls/);
+});
+
 test("web_fetch 失败结果也会缓存，重复调用不再出网", async () => {
   const oldJina = process.env.LINGMING_DISABLE_JINA;
   const oldFc = process.env.LINGMING_FIRECRAWL_KEY;

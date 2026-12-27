@@ -63,6 +63,7 @@ export {
   parseSearchHtml,
   parseSoHtml,
   parseSoMobileHtml,
+  parseToutiaoHtml,
   parseBaiduHtml,
   parseBingHtml,
   parseBingRss,
