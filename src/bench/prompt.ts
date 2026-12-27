@@ -46,7 +46,9 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     "",
     "## 附件怎么处理",
     "- 提示词里 `![附件 N](链接)` 是图片，`[附件 N](链接)` 是普通文件（CSV、PDF、表格等）。",
-    "- 要读文件内容：先用 fetch_to_file 下载到工作目录，再用 read_file 读；文件很大时只读需要的片段。网页下载的 HTML 文件头部通常是导航/菜单（可能占几万字节），正文在文件后半段——read_file 支持用 `offset` 参数从指定字节位置开始读，先小量读摸清正文位置，再设 offset 跳过导航直接读正文。",
+    allowFetch
+      ? "- 要读文件内容：先用 fetch_to_file 下载到工作目录，再用 read_file 读；文件很大时只读需要的片段。网页下载的 HTML 文件头部通常是导航/菜单（可能占几万字节），正文在文件后半段——read_file 支持用 `offset` 参数从指定字节位置开始读，先小量读摸清正文位置，再设 offset 跳过导航直接读正文。"
+      : "- 本题不能联网抓取附件；如果附件内容没有随消息提供，请基于可见信息作答并说明限制。",
     opts.attachmentCount
       ? `- 本题带 ${opts.attachmentCount} 个附件，开始作答前先确认哪些与问题直接相关。`
       : "- 本题没有附件，所有信息要么在题面里，要么需要联网检索。",

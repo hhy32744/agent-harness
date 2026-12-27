@@ -111,16 +111,26 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
 
       // 平台评分包含工具调用校验：不允许整题零工具、纯凭记忆直接作答。
       // 第一轮若模型直接给答案但一次工具都没调，先催它补一次检索核验再提交。
-      if (deps.requireToolCall && assistant.toolCalls.length === 0 && toolCallsUsed === 0 && !toolEnforced && turns < maxTurns) {
-        toolEnforced = true;
-        session.append(assistant);
-        session.append({
-          role: "user",
-          content:
-            "在提交最终答复前，请先至少调用一次可用工具（web_search 或 web_fetch）检索核验上述答案；拿到工具结果后再重新输出完整的最终答复。",
-        });
-        emit("tool.note", { event: "assistant.tool_required" }, turns);
-        continue;
+      if (
+        deps.requireToolCall &&
+        assistant.toolCalls.length === 0 &&
+        toolCallsUsed === 0 &&
+        !toolEnforced &&
+        turns < maxTurns
+      ) {
+        const available = registry.specs().map((t) => t.name);
+        if (available.length > 0) {
+          toolEnforced = true;
+          const webLike = available.filter((n) => n === "web_search" || n === "web_fetch" || n === "web_list").slice(0, 2);
+          const example = webLike.length > 0 ? `（例如 ${webLike.join(" / ")}）` : `（可用工具：${available.slice(0, 3).join(" / ")}）`;
+          session.append(assistant);
+          session.append({
+            role: "user",
+            content: `在提交最终答复前，请先至少调用一次可用工具${example}检索核验上述答案；拿到工具结果后再重新输出完整的最终答复。`,
+          });
+          emit("tool.note", { event: "assistant.tool_required" }, turns);
+          continue;
+        }
       }
 
       session.append(assistant);
@@ -200,6 +210,10 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
       }
     }
 
+    if (signal?.aborted) {
+      emit("session.end", { status: "aborted", reason: "调用方取消" }, turns);
+      return { status: "aborted", text: lastText, turns, toolCalls: toolCallsUsed, usage };
+    }
     if (!budgetHit) emit("turn.limit", { reason: "max_turns", maxTurns }, turns);
     // 兜底：预算耗尽前给模型一次"不带工具、只用已有信息作答"的机会。
     // 否则它若一直在调工具，最后一轮的 content 是空串，用户只会看到"没有文本答复"。
@@ -217,7 +231,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
       signal,
     });
     usage = addUsage(usage, lastChance.usage);
-    for (let retry = 0; retry < 2 && lastChance.content.trim() === ""; retry += 1) {
+    for (let retry = 0; retry < 2 && lastChance.content.trim() === "" && !signal?.aborted; retry += 1) {
       lastChance = await llm.chat({
         messages: [
           ...session.messages,
@@ -251,6 +265,11 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
       usage,
     };
   } catch (err) {
+    // 硬超时/调用方取消是主动中止，不是任务失败：保留已有文本，标记为 aborted。
+    if (signal?.aborted) {
+      emit("session.end", { status: "aborted", reason: "调用方取消" }, turns);
+      return { status: "aborted", text: lastText, turns, toolCalls: toolCallsUsed, usage };
+    }
     const message = describeError(err);
     emit("error", { message }, turns);
     emit("session.end", { status: "error", turns }, turns);

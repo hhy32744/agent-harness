@@ -144,5 +144,13 @@ async function withTimeout<T>(
 
 function clamp(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}\n...[已截断 ${text.length - max} 字符，超出 maxOutputChars=${max}]`;
+  const limit = Math.max(0, max);
+  const suffixFor = (kept: number) => `\n...[已截断 ${text.length - kept} 字符，超出 maxOutputChars=${limit}]`;
+  let kept = Math.max(0, limit - suffixFor(0).length);
+  const suffix = suffixFor(kept);
+  kept = Math.max(0, limit - suffix.length);
+  if (kept === 0) return text.slice(0, limit);
+  const finalSuffix = suffixFor(kept);
+  if (finalSuffix.length >= limit) return text.slice(0, limit);
+  return text.slice(0, limit - finalSuffix.length) + finalSuffix;
 }

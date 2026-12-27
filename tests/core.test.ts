@@ -696,6 +696,7 @@ test("工具输出超过 maxOutputChars 会被截断", async () => {
     { scope, sessionId: session.id, logger: () => {} },
   );
 
+  assert.ok(msg.content.length <= 100);
   assert.ok(msg.content.length < 200);
   assert.match(msg.content, /已截断/);
 });
@@ -800,4 +801,68 @@ test("LLM 返回非 2xx 时错误里带上状态码与响应体", async () => {
   });
 
   await assert.rejects(() => client.chat({ messages: [], tools: [] }), /429.*rate limited/);
+});
+
+test("OpenAICompatibleClient 在 signal 已取消时直接退出，不发出请求", async () => {
+  let called = 0;
+  const controller = new AbortController();
+  controller.abort();
+  const client = new OpenAICompatibleClient({
+    apiKey: "test-key",
+    fetchImpl: async () => {
+      called += 1;
+      return wireResponse("ok");
+    },
+  });
+
+  await assert.rejects(() => client.chat({ messages: [], tools: [], signal: controller.signal }), /已取消/);
+  assert.equal(called, 0);
+});
+
+test("loop 因外部取消中止时返回 aborted 并保留已有文本", async () => {
+  const controller = new AbortController();
+  const session = new Session();
+  const registry = new ToolRegistry().register({
+    name: "echo",
+    description: "取消信号",
+    parameters: { type: "object", properties: {} },
+    run() {
+      controller.abort();
+      return { content: "ok" };
+    },
+  });
+  let calls = 0;
+  const llm: LLMClient = {
+    name: "abort-test",
+    async chat() {
+      calls += 1;
+      return {
+        role: "assistant",
+        content: "已有答案",
+        toolCalls: [{ id: "c1", name: "echo", args: {} }],
+      };
+    },
+  };
+
+  const result = await runAgentLoop({ llm, registry, session, scope: baseScope(), signal: controller.signal });
+
+  assert.equal(result.status, "aborted");
+  assert.equal(result.text, "已有答案");
+  assert.equal(calls, 1);
+});
+
+test("requireToolCall 提示只列出实际注册的工具", async () => {
+  const session = new Session();
+  const registry = new ToolRegistry().register(echoTool());
+  const llm = new ScriptedLLM([say("先答"), say("再答")]);
+
+  const result = await runAgentLoop({ llm, registry, session, scope: baseScope(), requireToolCall: true });
+
+  assert.equal(result.status, "completed");
+  const reminder = session.messages.find(
+    (m) => m.role === "user" && typeof m.content === "string" && m.content.includes("可用工具"),
+  );
+  if (!reminder || typeof reminder.content !== "string") throw new Error("missing tool reminder");
+  assert.match(reminder.content, /echo/);
+  assert.doesNotMatch(reminder.content, /web_fetch/);
 });

@@ -41,6 +41,8 @@ const MAX_ENTRIES = 16;
 const MAX_PAGE_CHARS = 200_000;
 const MAX_RAW_HTML_CHARS = 250_000;
 const MAX_TOTAL_CHARS = 600_000;
+/** 失败缓存只保留一小段时间：瞬时 429/5xx 不能把同一题锁死到结束 */
+const FAILURE_TTL_MS = 60_000;
 
 /** 去掉 fragment 与常见跟踪参数，得到稳定的缓存 key。 */
 export function canonicalCacheKey(raw: string): string {
@@ -60,7 +62,7 @@ export function canonicalCacheKey(raw: string): string {
 export class PageCache {
   private readonly pages = new Map<string, CachedPage>();
   private readonly aliases = new Map<string, string>();
-  private readonly failures = new Map<string, string>();
+  private readonly failures = new Map<string, { content: string; at: number }>();
   private totalChars = 0;
 
   lookup(rawUrl: string): CacheLookup | undefined {
@@ -68,7 +70,10 @@ export class PageCache {
     const page = this.findPage(key);
     if (page) return { kind: "page", page };
     const failure = this.failures.get(key);
-    if (failure) return { kind: "failure", content: failure };
+    if (failure) {
+      if (Date.now() - failure.at <= FAILURE_TTL_MS) return { kind: "failure", content: failure.content };
+      this.failures.delete(key);
+    }
     return undefined;
   }
 
@@ -97,7 +102,7 @@ export class PageCache {
   setFailure(rawUrl: string, content: string): void {
     const key = canonicalCacheKey(rawUrl);
     if (this.findPage(key)) return;
-    this.failures.set(key, content);
+    this.failures.set(key, { content, at: Date.now() });
     while (this.failures.size > MAX_ENTRIES) {
       const first = this.failures.keys().next().value;
       if (first === undefined) break;

@@ -52,6 +52,8 @@ export async function readUrl(input: ReadInput): Promise<ReadResult> {
   const scope = new Scope({
     allowedTools: ["web_fetch"],
     allowedHosts: hosts,
+    // 终端里显式 read 本地地址（本地服务/调试）是用户主动行为，放行；设了 --host 时仍按白名单。
+    allowPrivateHosts: hosts === undefined,
     // 正文要原样带回终端，别让内核的输出预算先切一刀
     maxOutputChars: maxBytes * 2 + 4096,
     toolTimeoutMs: 30000,

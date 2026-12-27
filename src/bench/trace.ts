@@ -144,9 +144,20 @@ export class TraceWriter {
   }
 }
 
-/** 按 UTF-8 字节截断，避免把一个汉字切成半个 */
+/** 按 UTF-8 字节截断（含截断提示不超过 maxBytes），避免把一个汉字切成半个 */
 function clampField(text: string, maxBytes = MAX_FIELD_BYTES): string {
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffix = "…[已截断]";
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (maxBytes <= suffixBytes) return truncateUtf8(text, Math.max(0, maxBytes));
+  return truncateUtf8(text, maxBytes - suffixBytes) + suffix;
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
   const buf = Buffer.from(text, "utf8").subarray(0, maxBytes);
-  return `${buf.toString("utf8")}…[已截断]`;
+  let out = buf.toString("utf8");
+  // 末尾若是被切开的半个多字节字符，解码会留下 U+FFFD；去掉它保证不超字节上限。
+  while (out.endsWith("\uFFFD")) out = out.slice(0, -1);
+  return out;
 }

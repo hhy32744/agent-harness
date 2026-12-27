@@ -15,6 +15,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { redactSecretsInText } from "./redact";
 
 // ---- 配置 ----
 const MEMORY_ENV_DIR = "LINGMING_MEMORY_DIR";
@@ -101,7 +102,7 @@ export function cosine(a: string[], b: string[]): number {
 // ---- 脱敏 ----
 /** 写入前脱敏：去掉 URL query/fragment、密钥、控制字符 */
 function sanitize(text: string, maxChars: number): string {
-  return text
+  const cleaned = text
     .replace(/https?:\/\/[^\s"'<>)\]]+/g, (m) => {
       // 保留域名，去掉签名 query（附件签名链接只在本轮有效，不能落盘）
       try {
@@ -111,16 +112,17 @@ function sanitize(text: string, maxChars: number): string {
         return m;
       }
     })
-    .replace(/\b(sk-[A-Za-z0-9]+|Bearer\s+[A-Za-z0-9._-]+)\b/g, "[redacted]")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
-    .slice(0, maxChars);
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  return redactSecretsInText(cleaned).slice(0, maxChars);
 }
 
 // ---- 存储 ----
 function memoryDir(): string | null {
   if (process.env[MEMORY_ENV_ENABLE] === "0") return null;
   const dir = process.env[MEMORY_ENV_DIR]?.trim();
-  return dir ? resolve(dir) : DEFAULT_DIR;
+  if (dir) return resolve(dir);
+  // 默认目录只在显式开启时启用，避免评测跑题把题目/答案落进用户主目录造成污染。
+  return process.env[MEMORY_ENV_ENABLE] === "1" ? DEFAULT_DIR : null;
 }
 
 function tasksFile(): string | null {

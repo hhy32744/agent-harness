@@ -22,8 +22,53 @@ export interface Attachment {
 const IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g;
 const LINK_RE = /\[([^\]]*)\]\(([^)\s]+)\)/g;
 /** 查询串里出现这些键就当"带签名"，整条查询串丢掉 */
-const SIGNED_KEYS = /(^|[?&])(signature|sig|token|expires|x-amz-|x-goog-|access[_-]?key|auth|key)=/i;
+const SIGNED_KEYS = /(^|[?&])(signature|sig|token|expires|x-amz-|x-goog-|access[_-]?key|auth|key|apikey|api_key|secret|password)=/i;
 const URL_RE = /https?:\/\/[^\s"'<>)\]，。；：、]+/g;
+/**
+ * 通用凭据模式：即便调用方没有把某个 key 放进 secrets，也不能让它在轨迹/日志里裸奔。
+ * 只匹配足够长的 token，避免误伤普通英文单词（例如 "demo"、"task"）。
+ */
+const SECRET_PATTERNS: Array<{ re: RegExp; to: string }> = [
+  { re: /\bBearer\s+[^\s,;")]+/gi, to: "Bearer [REDACTED]" },
+  { re: /\btvly-[A-Za-z0-9_-]{8,}\b/g, to: "[REDACTED]" },
+  { re: /\bfc-[A-Za-z0-9_-]{12,}\b/g, to: "[REDACTED]" },
+  { re: /\bsk-[A-Za-z0-9_-]{8,}\b/g, to: "[REDACTED]" },
+  { re: /\bAIza[0-9A-Za-z_-]{20,}\b/g, to: "[REDACTED]" },
+  { re: /\bgh[pousr]_[A-Za-z0-9_]{10,}\b/g, to: "[REDACTED]" },
+  {
+    re: /(\b(?:api[_-]?key|apikey|secret|password|passwd|access[_-]?token)\s*[=:]\s*["']?)[A-Za-z0-9._-]{6,}/gi,
+    to: "$1[REDACTED]",
+  },
+];
+
+/** 用通用凭据模式抹一遍文本（memory 落盘等不走完整 Redactor 的场景也可复用） */
+export function redactSecretsInText(input: string): string {
+  let s = input;
+  for (const { re, to } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    s = s.replace(re, to);
+  }
+  return s;
+}
+
+/**
+ * 从环境变量里收集所有长得像凭据的值（API key / token / cookie），供 Redactor 兜底替换。
+ * 只读值、不写日志；值太短或明显是开关/数字的跳过。
+ */
+export function collectSecretsFromEnv(env: Record<string, string | undefined>): string[] {
+  const out: Set<string> = new Set();
+  for (const [name, raw] of Object.entries(env)) {
+    if (!raw) continue;
+    if (!/(?:^|_)(?:API_?KEYS?|KEYS?|TOKENS?|SECRETS?|PASSWORDS?|COOKIES?)(?:_\d+)?$/i.test(name)) continue;
+    for (const part of raw.split(/[\s,;]+/)) {
+      const v = part.trim();
+      if (v.length < 6) continue;
+      if (/^(?:true|false|enabled|disabled|yes|no)$/i.test(v)) continue;
+      out.add(v);
+    }
+  }
+  return [...out];
+}
 
 /**
  * 从提示词里按出现顺序抽出附件。
@@ -127,9 +172,9 @@ export class Redactor {
     // 3) 其余 URL：带签名的只留 origin + path
     s = s.replace(URL_RE, (u) => stripSignedQuery(u));
 
-    // 4) 凭据原文
+    // 4) 凭据原文 + 通用凭据模式
     // Bearer 后面跟着的任何 token 都当凭据处理，不管长短 —— 短 key 也不能漏
-    s = s.replace(/Bearer\s+[^\s,;")]+/gi, "Bearer [REDACTED]");
+    s = redactSecretsInText(s);
     for (const secret of this.secrets) {
       // 太短的串做全局替换会误伤正常文字（比如 4 个字符的测试 key），
       // 这种只替换 Bearer 形式，上面那条正则已经覆盖。

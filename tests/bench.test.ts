@@ -17,7 +17,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { parseArgv, UsageError } from "../src/cli/args";
-import { Redactor, extractAttachments, isSignedUrl, stripSignedQuery } from "../src/bench/redact";
+import { Redactor, collectSecretsFromEnv, extractAttachments, isSignedUrl, redactSecretsInText, stripSignedQuery } from "../src/bench/redact";
 import { createBenchTools, resolveInside } from "../src/bench/tools";
 import { TraceWriter } from "../src/bench/trace";
 import { buildBenchSystemPrompt } from "../src/bench/prompt";
@@ -228,6 +228,28 @@ test("isSignedUrl / stripSignedQuery：只对有签名参数的 URL 动手", () 
   assert.equal(stripSignedQuery("https://x/y.png?id=1"), "https://x/y.png?id=1");
 });
 
+test("Redactor 通用凭据模式与 env 密钥收集", () => {
+  const out = redactSecretsInText(
+    "tvly-abcdefgh12345678 fc-abcdefghijkl123456 sk-abcdefgh1234 password: secret1234 api_key=abc12345",
+  );
+  assert.doesNotMatch(out, /tvly-abcdefgh|fc-abcdefghijkl|sk-abcdefgh|secret1234|abc12345/);
+  assert.match(out, /\[REDACTED\]/);
+
+  const secrets = collectSecretsFromEnv({
+    LINGMING_TAVILY_KEY: "tvly-firstkey123456",
+    LINGMING_TAVILY_KEY_2: "tvly-secondkey123456",
+    LINGMING_TAVILY_KEYS: "tvly-thirdkey123456,tvly-fourthkey123456",
+    LINGMING_ENABLE_API_SEARCH: "1",
+    DASHSCOPE_API_KEY: "sk-envsecret123456",
+  });
+  assert.ok(secrets.includes("tvly-firstkey123456"));
+  assert.ok(secrets.includes("tvly-secondkey123456"));
+  assert.ok(secrets.includes("tvly-thirdkey123456"));
+  assert.ok(secrets.includes("tvly-fourthkey123456"));
+  assert.ok(secrets.includes("sk-envsecret123456"));
+  assert.ok(!secrets.includes("1"));
+});
+
 test("resolveInside：工作目录内放行，`..` 与绝对路径逃逸拒绝", () => {
   const cwd = join(tmpdir(), "lingming-inside");
   assert.equal(resolveInside(cwd, "answer.txt"), join(cwd, "answer.txt"));
@@ -296,7 +318,7 @@ test("TraceWriter：time 严格递增，超长字段按字节截断", () => {
 
     const rows = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     // 字段被截到 6000 字节上下，不再是 20000 个汉字
-    assert.ok(Buffer.byteLength(rows[0].content, "utf8") < 7000);
+    assert.ok(Buffer.byteLength(rows[0].content, "utf8") <= 6000);
     assert.match(rows[0].content, /已截断/);
     for (let i = 1; i < rows.length; i += 1) assert.ok(rows[i].time > rows[i - 1].time);
   } finally {
@@ -1087,6 +1109,20 @@ test("Scope deniedHosts：按后缀标签边界拦截，render 允许时显式�
   assert.equal(scope.isDeniedHost("notzhihu.com"), false);
   assert.equal(scope.canFetchUrl("https://zhuanlan.zhihu.com/p/1").allowed, false);
   assert.equal(scope.canFetchUrl("https://zhuanlan.zhihu.com/p/1", { allowDenied: true }).allowed, true);
+});
+
+test("Scope 默认拒绝本机/内网地址，显式写入 allowedHosts 时放行", () => {
+  const scope = new Scope();
+  assert.equal(scope.canFetchUrl("http://127.0.0.1:8080/x").allowed, false);
+  assert.equal(scope.canFetchUrl("http://localhost/x").allowed, false);
+  assert.equal(scope.canFetchUrl("http://10.0.0.8/x").allowed, false);
+  assert.equal(scope.canFetchUrl("http://192.168.1.2/x").allowed, false);
+  assert.equal(scope.canFetchUrl("http://[::1]/x").allowed, false);
+  assert.equal(scope.canFetchUrl("https://example.com/x").allowed, true);
+  assert.equal(scope.canFetchUrl("https://fcbarcelona.com/x").allowed, true);
+
+  const localAllowed = Scope.crawler(["127.0.0.1"]);
+  assert.equal(localAllowed.canFetchUrl("http://127.0.0.1:8080/x").allowed, true);
 });
 
 test("capSearchQueries：多查询按实际查询条数扣预算，超出剩余额度直接跳过", async () => {

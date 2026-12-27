@@ -87,7 +87,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 {"seq":0,"turn":0,"time":1796867509620,"role":"system","content":"你是 lingming，..."}
 {"seq":1,"turn":1,"time":1796867509621,"role":"user","content":"求 19 与 23 的和，并把结果写入 answer.txt。"}
 {"seq":2,"turn":1,"time":1796867509629,"role":"assistant","content":""}
-{"seq":3,"turn":1,"time":1796867509630,"role":"tool","name":"write_file","arguments":{"path":"answer.txt","text":"42"},"result":"{\"path\":\"answer.txt\",\"bytes\":2}","end_time":1796867509629}
+{"seq":3,"turn":1,"time":1796867509630,"role":"tool","name":"write_file","arguments":{"path":"answer.txt","text":"42"},"result":"{\"path\":\"answer.txt\",\"bytes\":2}"}
 {"seq":4,"turn":2,"time":1796867509634,"role":"assistant","content":"19 与 23 的和是 42，已写入 answer.txt。"}
 ```
 
@@ -95,7 +95,7 @@ stdout 只有一对标记，标记内是一个 JSON 对象；所有进度、警�
 
 - `seq` 从 0 连续；`time` 是 Unix 毫秒；系统提示 `turn=0`，用户提示与首轮助手都记 `1`。
 - 只调工具时 `assistant.content` 是空串 —— 这是协议允许的，不要删掉这一行，否则轮次对不上。
-- 每次工具调用**在同一条记录里**写 `name` / `arguments`（对象）/ `result`（字符串），另带 `end_time`。
+- 每次工具调用**在同一条记录里**写 `name` / `arguments`（对象）/ `result`（字符串）。
 - 工具被 scope 拒绝、超时、参数非法也都会记一条 `role=tool`，`result` 是模型能读的错误文本。
 - 超过 3.8 MiB 后停止追加（平台上限 4 MiB），宁可少记也不写半行；丢弃数量会在 stderr 说明。
 - **单条正文 / 结果按 UTF-8 截断到 6000 字节**。抓一次网页就是十几 KB HTML，不截断会被平台判 `invalid tool trace` —— 这是实测踩过的坑。

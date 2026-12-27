@@ -19,6 +19,8 @@ import {
 
 const USER_AGENT = "agent-harness/0.1 (+crawler agent)";
 const MAX_BYTES = 512 * 1024;
+/** 单次 web_fetch 最多读入内存的响应体字节数，防止超大文件把进程撑爆 */
+const MAX_FETCH_BODY_BYTES = 12 * 1024 * 1024;
 /** 正文默认回填多少字符：12k 字符 ≈ 4k token，够读完一篇新闻稿又不至于把上下文撑爆 */
 const DEFAULT_TEXT_CHARS = 12_000;
 const MAX_TEXT_CHARS = 80_000;
@@ -640,7 +642,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       "多个候选 URL 需要在同一步并行预读时，可传 urls 字符串数组（最多 5 个，各页自动分配输出预算）；" +
       "长文只关心某几个关键词/字段时传 focus（如人名、指标、日期），会按相关度节选最匹配的段落窗口，避免整页灌入上下文。" +
       "相同 URL 本题内会复用缓存，不重复出网。需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
-      "只能访问作用域白名单内的主机；重定向后的最终主机同样受白名单约束。",
+      "抓取前会检查作用域（禁止站点/允许主机）与单主机次数上限；重定向后的最终主机同样受约束。",
     parameters: {
       type: "object",
       properties: {
@@ -859,7 +861,19 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         return { content: `[scope] 重定向到 ${finalUrl.hostname} 被拒绝：${finalVerdict.reason}`, isError: true };
       }
 
-      const buf = Buffer.from(await resp.arrayBuffer());
+      const loaded = await readResponseBodyCapped(resp, MAX_FETCH_BODY_BYTES);
+      if (!loaded.buf) {
+        const payload = {
+          url: finalUrl.toString(),
+          status: resp.status,
+          contentType: resp.headers.get("content-type") ?? "",
+          failed: true,
+          tooLarge: true,
+          hint: "网页响应过大（超过 12MB），已放弃读取；请改用搜索摘要或换一个来源。",
+        };
+        return { content: JSON.stringify(payload), isError: false };
+      }
+      const buf = loaded.buf;
       const contentType = resp.headers.get("content-type") ?? "";
       const statusLooksBlocked = resp.status === 403 || resp.status === 429 || resp.status >= 500;
 

@@ -7,7 +7,7 @@
  * 与 scope 的关系（重要）：
  *   - 搜索请求固定发往**配置的搜索端点**，URL 不由模型控制，因此不走抓取主机白名单；
  *   - 但工具本身仍受 scope 的工具白名单约束（不想让它联网就把 web_search 从 allowedTools 里去掉）；
- *   - 搜索结果里的真实页面依旧要用 web_fetch 抓，那一步照常受主机白名单限制。
+ *   - 搜索结果里的真实页面依旧要用 web_fetch 抓，那一步照常受禁止站点与每主机抓取上限约束。
  *
  * 后端（provider）—— 为什么要做多引擎：
  *   单一引擎在中文长尾问题上会"静默降级"：必应遇到冷门 query 时不给报错，
@@ -1359,6 +1359,9 @@ async function warmBaiduCookie(fetchImpl: typeof fetch, timeoutMs: number): Prom
  */
 export async function attemptProvider(input: AttemptInput): Promise<SearchAttempt> {
   const started = Date.now();
+  if (input.signal?.aborted) {
+    return { provider: input.name, hits: [], coverage: 0, ms: 0, reason: "已取消" };
+  }
 
   // 百度：搜索前预热首页拿 BAIDUID，显著降低撞 wappass 验证码的概率。
   // 显式传入的 baiduCookie 优先级更高（用户可能给了完整 cookie），预热只在没传时兜底。
@@ -1380,7 +1383,11 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
   const effectiveTimeoutMs = SO_VIA_FIRECRAWL() && input.name === "so" ? Math.max(input.timeoutMs, 30_000) : input.timeoutMs;
   const timer = setTimeout(() => controller.abort(new Error(`搜索超时 ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
   const onOuterAbort = () => controller.abort(input.signal?.reason);
-  input.signal?.addEventListener("abort", onOuterAbort, { once: true });
+  if (input.signal?.aborted) {
+    controller.abort(input.signal.reason);
+  } else {
+    input.signal?.addEventListener("abort", onOuterAbort, { once: true });
+  }
 
   try {
     if (input.name === "so" && SO_VIA_FIRECRAWL()) {
@@ -1411,13 +1418,13 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
             method: "POST",
             headers: plan.headers,
             // 认证已走 Authorization: Bearer 头，body 里不再传 api_key（旧版用法）。
-            // search_depth=advanced 返回更完整的 content（含正文段落），对 accuracy@1 的
-            // 「精确数字/日期」题比 basic 更关键；include_answer 让 Tavily 直接给出综合答案。
+            // search_depth 默认 advanced（正文更完整，精确数字/日期题更稳），额度紧张时可用
+            // LINGMING_TAVILY_DEPTH=basic 降本；include_answer 默认开，LINGMING_TAVILY_ANSWER=0 可关。
             body: JSON.stringify({
               query: input.query,
               max_results: input.limit,
-              search_depth: "advanced",
-              include_answer: true,
+              search_depth: process.env.LINGMING_TAVILY_DEPTH === "basic" ? "basic" : "advanced",
+              include_answer: process.env.LINGMING_TAVILY_ANSWER !== "0",
             }),
             signal: controller.signal,
             redirect: "follow",
@@ -1819,6 +1826,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       });
       last = attempt;
       if (attempt.hits.length > 0) return attempt;
+      if (args.signal?.aborted) return attempt;
       if (attempt.reason && TAVILY_FATAL.test(attempt.reason)) {
         blockedTavilyKeyIdx.add(idx);
         args.logger?.("search.tavily.key_disabled", {
@@ -1828,6 +1836,15 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         });
         tavilyKeyCursor = (idx + 1) % tavilyKeys.length;
         continue;
+      }
+      if (attempt.reason) {
+        // 非凭据级失败（超时/5xx/解析失败）也换下一个 key 试一次：可能是单 key 限流或瞬时抖动。
+        const hasRemaining = tavilyKeys.some((_, i) => !tried.has(i) && !blockedTavilyKeyIdx.has(i));
+        if (hasRemaining) {
+          args.logger?.("search.tavily.key_retry", { keyIndex: idx, reason: attempt.reason });
+          tavilyKeyCursor = (idx + 1) % tavilyKeys.length;
+          continue;
+        }
       }
       return attempt;
     }
@@ -1864,7 +1881,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       "所有引擎都没匹配上时，会自动剥掉疑问词、用核心词再搜一轮，并补充头条搜索做低置信召回。" +
       "若中文热梗、新闻或新事件在主引擎里反复查不到，也可显式用 provider=toutiao 换一路结果。" +
       "比单引擎更不容易被某家的降级结果带偏；也可指定 provider 只查一家。" +
-      "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受主机白名单约束）。",
+      "只拿候选链接和摘要；要读正文请再用 web_fetch 抓具体 URL（那一步受每主机抓取上限与禁止站点约束）。",
     parameters: {
       type: "object",
       properties: {

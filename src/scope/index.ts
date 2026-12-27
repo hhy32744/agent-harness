@@ -19,6 +19,8 @@ export interface ScopePolicy {
   allowedHosts?: string[];
   /** 禁止直接抓取的主机名后缀（如 UGC 平台）；优先级高于 allowedHosts，后缀匹配 */
   deniedHosts?: string[];
+  /** 是否允许抓取本机/内网地址（默认禁止；显式写入 allowedHosts 也会放行，便于本地 mock/CLI read） */
+  allowPrivateHosts?: boolean;
   /** agent loop 的最大轮次 */
   maxTurns: number;
   /** 整个会话最多允许的工具调用次数 */
@@ -83,22 +85,62 @@ export class Scope {
     });
   }
 
-  /** 主机白名单 + 黑名单判定，`*.example.com` 同时匹配子域 */
+  /** 本机/内网地址默认禁止（SSRF 防护）；显式写进 allowedHosts 时放行（测试本地 mock server 需要） */
+  private isPrivateHost(hostname: string): boolean {
+    let host = hostname.toLowerCase().replace(/\.$/, "");
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    if (host === "localhost" || host.endsWith(".localhost")) return true;
+    if (host.includes(":")) {
+      if (host === "::" || host === "::1") return true;
+      if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return true;
+      if (host.startsWith("::ffff:")) return this.isPrivateIPv4(host.slice("::ffff:".length));
+      return false;
+    }
+    return this.isPrivateIPv4(host);
+  }
+
+  private isPrivateIPv4(host: string): boolean {
+    const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    const octets = m.slice(1).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return false;
+    const a = octets[0] ?? -1;
+    const b = octets[1] ?? -1;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 198 && (b === 18 || b === 19))
+    );
+  }
+
+  /** 主机白名单 + 黑名单判定，`*.example.com` 同时匹配子域；未显式放行时拒绝内网地址 */
   canFetchHost(hostname: string, opts: { allowDenied?: boolean } = {}): CheckResult {
     if (!opts.allowDenied && this.isDeniedHost(hostname)) {
       return { allowed: false, reason: `主机 ${hostname} 在抓取禁用列表中` };
     }
     const allow = this.policy.allowedHosts;
-    if (!allow) return { allowed: true };
     const host = hostname.toLowerCase();
-    for (const pattern of allow) {
-      const p = pattern.toLowerCase();
-      if (p === host) return { allowed: true };
-      if (p.startsWith("*.") && (host === p.slice(2) || host.endsWith(p.slice(1)))) {
-        return { allowed: true };
+    if (allow) {
+      for (const pattern of allow) {
+        const p = pattern.toLowerCase();
+        if (p === host) return { allowed: true };
+        if (p.startsWith("*.") && (host === p.slice(2) || host.endsWith(p.slice(1)))) {
+          return { allowed: true };
+        }
       }
     }
-    return { allowed: false, reason: `主机 ${hostname} 不在抓取白名单 ${allow.join(",")} 中` };
+    if (!this.policy.allowPrivateHosts && this.isPrivateHost(hostname)) {
+      return { allowed: false, reason: `主机 ${hostname} 是本机/内网地址，已拒绝` };
+    }
+    if (allow) {
+      return { allowed: false, reason: `主机 ${hostname} 不在抓取白名单 ${allow.join(",")} 中` };
+    }
+    return { allowed: true };
   }
 
   canFetchUrl(raw: string, opts: { allowDenied?: boolean } = {}): CheckResult {

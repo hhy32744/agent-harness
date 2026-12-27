@@ -651,3 +651,47 @@ test("Tavily 多 key 池：首个 key 额度耗尽（432）自动切换下一个
   assert.equal((JSON.parse(r2.content) as { count: number }).count, 1);
   assert.deepEqual(usedKeys, ["dead-key", "good-key", "good-key"], "已失效的 key 后续不再请求");
 });
+
+test("Tavily 多 key 池：非凭据级失败（503）也换下一个 key 重试", async () => {
+  clearSearchCache();
+  const usedKeys: string[] = [];
+  const tool = createWebSearchTool({
+    provider: "tavily",
+    apiKeys: ["flaky-key", "good-key"],
+    fetchImpl: (async (_url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string>)?.authorization ?? "";
+      const key = auth.replace(/^Bearer\s+/i, "");
+      usedKeys.push(key);
+      if (key === "flaky-key") {
+        return { ok: false, status: 503, statusText: "Service Unavailable", text: async () => "{}" } as unknown as Response;
+      }
+      const payload = JSON.stringify({
+        results: [{ title: "测试结果", url: "https://r.test/a", content: "来自备用 key 的内容" }],
+      });
+      return { ok: true, status: 200, statusText: "OK", text: async () => payload } as unknown as Response;
+    }) as typeof fetch,
+  });
+  const ctx = { scope: new Scope(), sessionId: "x", logger: () => {} };
+
+  const r = await tool.run({ query: "测试临时失败切换 key" }, ctx);
+  assert.equal((JSON.parse(r.content) as { count: number }).count, 1);
+  assert.deepEqual(usedKeys, ["flaky-key", "good-key"]);
+});
+
+test("web_search：signal 已取消时不再发起搜索请求", async () => {
+  clearSearchCache();
+  let calls = 0;
+  const controller = new AbortController();
+  controller.abort();
+  const tool = createWebSearchTool({
+    provider: "tavily",
+    apiKeys: ["k1"],
+    fetchImpl: (async () => {
+      calls += 1;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  });
+
+  await tool.run({ query: "取消后不应出网" }, { scope: new Scope(), sessionId: "x", logger: () => {}, signal: controller.signal });
+  assert.equal(calls, 0);
+});
