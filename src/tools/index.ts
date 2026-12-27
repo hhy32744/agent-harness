@@ -4,6 +4,7 @@ export {
   webTools,
   fetchUrlTool,
   createFetchUrlTool,
+  createWebListTool,
   createWebReadTool,
   extractLinksTool,
   extractImagesTool,

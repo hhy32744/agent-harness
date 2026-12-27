@@ -7,6 +7,7 @@
 import type { ToolDefinition } from "./types";
 import {
   createFetchUrlTool,
+  createWebListTool,
   createWebReadTool,
   extractImagesTool,
   extractLinksTool,
@@ -66,6 +67,9 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
         break;
       case "web_read":
         tools.push(createWebReadTool(pageCache));
+        break;
+      case "web_list":
+        tools.push(createWebListTool());
         break;
       case "extract_links":
         tools.push(extractLinksTool);

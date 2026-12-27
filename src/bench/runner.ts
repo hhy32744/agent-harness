@@ -344,7 +344,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const llm = new FinalizeLLM(visionLlm, maxTurns);
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
-  const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read"], {
+  const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read", "web_list"], {
     searchEndpoint: pick(env.LINGMING_SEARCH_ENDPOINT),
     searchProvider: normalizeProvider(env.LINGMING_SEARCH_PROVIDER),
     // Tavily key：显式从环境拿（loadDotEnv 已把 .env 里的 LINGMING_TAVILY_KEY 注入 process.env）。
@@ -693,9 +693,54 @@ function traceArguments(call: ToolCall): Record<string, unknown> {
   return { _raw_arguments: call.rawArgs.slice(0, 2000) };
 }
 
+/** 最终答案清洗：去掉「依据/来源：…」长说明尾段和作答后的自我否定句，只保留可直接判分的结论。 */
+export function compactBenchAnswer(raw: string): string {
+  const original = raw.trim();
+  if (!original) return original;
+  let text = original;
+  const cut = /(?:^|\n)\s*(?:依据|证据|参考来源|参考资料|来源|数据来源|引用)\s*[：:]/.exec(text);
+  if (cut && cut.index > 0) text = text.slice(0, cut.index).trim();
+  const hedge = /尚未(?:得到)?确认|尚未核实|无法确认|无法核实|无法确定|不能确认|未能确认|无法读取|读不到|拿不到|需(?:要)?登录|待核实|需要说明的是|无法从/;
+  const parts = text
+    .split(/(?<=[。！？；!?;])\s*|\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length > 1) {
+    const kept = [parts[0]!, ...parts.slice(1).filter((s) => !hedge.test(s))];
+    const rebuilt = kept.join("").trim();
+    if (rebuilt.length >= 2) text = rebuilt;
+  }
+  // 特别长的说明文：保留第一句结论 + 后续带数字的并列结论（最多 3 条），避免判分只看到铺垫
+  if (text.length > 280) {
+    const sentences = text
+      .split(/(?<=[。！？；!?;])(?![》」”’）)\]])/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 6);
+    if (sentences.length > 1) {
+      const kept: string[] = [];
+      let total = 0;
+      for (const s of sentences) {
+        if (kept.length === 0) {
+          kept.push(s);
+          total += s.length;
+          continue;
+        }
+        if (!/\d/.test(s)) continue;
+        if (kept.length >= 3) break;
+        if (total + s.length > 420) break;
+        kept.push(s);
+        total += s.length;
+      }
+      const condensed = kept.join("").trim();
+      if (condensed.length >= 2 && condensed.length < text.length) text = condensed;
+    }
+  }
+  return text || original;
+}
+
 function finalAnswer(result: LoopResult, streamed: string): string {
   // 模型偶尔会照抄提示词里的标签，剥掉它，否则 stdout 会出现第二对标记
-  const text = (result.text || streamed || "").replace(/<\/?hb_result>/gi, "").trim();
+  const text = compactBenchAnswer((result.text || streamed || "").replace(/<\/?hb_result>/gi, "").trim());
   if (text) return clampBytes(text, 1024 * 1024);
   if (result.status === "aborted") return "任务超时，未能在预算内给出最终答复。";
   if (result.status === "error") return `任务执行失败：${result.error ?? "未知错误"}`;

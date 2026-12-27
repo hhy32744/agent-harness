@@ -31,6 +31,7 @@ export const PLAYBOOKS: readonly Playbook[] = [
     description: "按官网栏目、列表页、日期区间逐条计数或筛选",
     steps: [
       "先找到官方列表页与栏目说明，确认是否还有同名或更完整的子栏目。",
+      "确认起始列表页 URL 后，优先调用 web_list(url, dateFrom, dateTo) 自动翻页、去重并按日期区间统计 count；它返回 earliest/latest 与 items，并会提示是否 truncated（达到页数/时间上限）。若 web_list 识别不到条目，再用 web_fetch 查看单页结构并人工翻页。",
       "观察分页 URL 规律与每页条数；按日期倒序时先估算目标页码范围，再抓取覆盖区间的页并补齐缺口；候选页较多时用 web_fetch(urls=[...]) 一次并行预读（最多 5 页），每页带 focus 提取目标日期/标题字段。",
       "区间边界按日期逐条核对，包含起止日；用 URL/标题/日期去重，不把估计数当结果。",
       "详情链接 URL 若含日期，可辅助判断页面覆盖范围；但最终以列表或正文显示的日期为准。",

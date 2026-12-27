@@ -954,6 +954,364 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
 
 export const fetchUrlTool: ToolDefinition = createFetchUrlTool();
 
+// ============================================================================
+// 通用列表翻页枚举：栏目/公告/归档等分页列表自动翻页，按日期区间统计条目
+// ============================================================================
+
+const LIST_PAGE_TIMEOUT_MS = 7_000;
+const LIST_TOTAL_BUDGET_MS = 40_000;
+const LIST_DEFAULT_MAX_PAGES = 20;
+const LIST_HARD_MAX_PAGES = 60;
+
+interface ListRow {
+  date: string;
+  title: string;
+  pos: number;
+}
+
+function normalizeListDate(raw: string): string | null {
+  const m = /^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?$/.exec(raw.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (y < 1990 || y > 2099 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${m[1]}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function titleLooksLikeNoise(title: string): boolean {
+  const t = title.replace(/\s+/g, "").replace(/[>»›]+$/g, "").trim();
+  if (t.length < 4) return true;
+  if (/^(下一页|上一页|首页|尾页|末页|下页|更多|more|next|prev|previous|last|first)$/i.test(t)) return true;
+  if (/^(登录|注册|关于我们|联系我们|网站地图|版权声明|隐私政策|帮助中心)$/.test(t)) return true;
+  if (/^\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?$/.test(t)) return true;
+  return false;
+}
+
+function extractListRows(html: string): Array<{ date: string; title: string }> {
+  const source = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script\b[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[\s\S]*?<\/noscript>/gi, " ");
+  const rows: ListRow[] = [];
+  const seen = new Set<string>();
+  const push = (dateRaw: string, titleRaw: string, pos: number): void => {
+    const date = normalizeListDate(dateRaw);
+    if (!date) return;
+    const title = stripTags(titleRaw)
+      .replace(/^[\s\-–—|·•:：]+|[\s\-–—|·•:：]+$/g, "")
+      .replace(/\s+/g, " ")
+      .slice(0, 200);
+    if (titleLooksLikeNoise(title)) return;
+    const key = `${date}|${title.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    rows.push({ date, title, pos });
+  };
+
+  const datePat = /((?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?)/;
+
+  // 1) 锚点（及锚点 title 属性）+ 同一列表项内的近邻日期。
+  //    日期搜索严格限制在本条目范围内，遇到下一个 <li>/<a>/<tr> 就停，
+  //    否则会把下一条的日期张冠李戴到当前标题上。
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  for (let m = anchorRe.exec(source); m; m = anchorRe.exec(source)) {
+    const attrs = m[1] ?? "";
+    const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? "";
+    if (href && /^(javascript:|#|mailto:|tel:)/i.test(href.trim())) continue;
+    const titleAttr = /\btitle\s*=\s*["']([^"']{4,180})["']/i.exec(attrs)?.[1];
+    const text = stripTags(m[2] ?? "");
+    const title = stripTags(titleAttr ?? "") || text;
+    if (title.length < 4 || title.length > 180 || titleLooksLikeNoise(title)) continue;
+    const end = m.index + m[0].length;
+    let after = source.slice(end, end + 360);
+    const nextBoundary = after.search(/<li\b|<a\b|<tr\b/i);
+    if (nextBoundary >= 0) after = after.slice(0, nextBoundary);
+    let before = source.slice(Math.max(0, m.index - 200), m.index);
+    const prevBoundary = Math.max(before.lastIndexOf("</li>"), before.lastIndexOf("</tr>"), before.lastIndexOf("</a>"));
+    if (prevBoundary >= 0) before = before.slice(prevBoundary + 1);
+    const dm = datePat.exec(after) ?? datePat.exec(before);
+    if (!dm) continue;
+    push(dm[1]!, title, m.index);
+  }
+
+  // 2) 无锚点的 <li> 块兜底：块内含日期，去掉日期后的剩余文本作为标题
+  const liRe = /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+  for (let m = liRe.exec(source); m; m = liRe.exec(source)) {
+    if (/<a\b/i.test(m[1] ?? "")) continue; // 已由上面的锚点规则处理，避免重复/串日期
+    const text = stripTags(m[1] ?? "");
+    const dm = datePat.exec(text);
+    if (!dm) continue;
+    const rest = text.replace(dm[1]!, " ").replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ").trim();
+    push(dm[1]!, rest, m.index);
+  }
+
+  // 3) 纯文本行兜底（仅当上面结构化规则几乎没抓到）
+  if (rows.length < 3) {
+    const base = source.length;
+    const text = htmlToText(source);
+    let offset = 0;
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      const dm = datePat.exec(trimmed);
+      if (dm && trimmed.length <= 220) {
+        const rest = trimmed.replace(dm[1]!, " ").replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ").trim();
+        push(dm[1]!, rest, base + offset);
+      }
+      offset += line.length + 1;
+    }
+  }
+
+  rows.sort((a, b) => a.pos - b.pos);
+  return rows.map(({ date, title }) => ({ date, title }));
+}
+
+/** 找列表下一页：优先 rel=next / 「下一页」锚点，再退回 listN.htm 递增页码。 */
+function findNextListPage(html: string, currentUrl: string): string | null {
+  const source = html.replace(/<script\b[\s\S]*?<\/script>/gi, " ").replace(/<style\b[\s\S]*?<\/style>/gi, " ");
+  const anchorRe = /<a\b([^>]*)>([\s\S]{0,160}?)<\/a>/gi;
+  let relNext: string | null = null;
+  let labelNext: string | null = null;
+  for (let m = anchorRe.exec(source); m; m = anchorRe.exec(source)) {
+    const attrs = m[1] ?? "";
+    const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]?.trim() ?? "";
+    if (!href || /^(javascript:|#|mailto:|tel:)/i.test(href)) continue;
+    let abs: string;
+    try {
+      abs = new URL(href, currentUrl).toString().split("#")[0]!;
+    } catch {
+      continue;
+    }
+    if (!/^https?:\/\//i.test(abs)) continue;
+    const labelRaw = stripTags(m[2] ?? "");
+    const compact = labelRaw.replace(/\s+/g, "");
+    if (/尾页|末页|last/i.test(compact)) continue;
+    if (/\brel\s*=\s*["'][^"']*\bnext\b/i.test(attrs) && !relNext) relNext = abs;
+    const trimmed = compact.replace(/[>»›]+$/g, "");
+    if (/^(下一页|下页|下一頁|next|nextpage|›|»|>+)$/i.test(trimmed) || /^下一页/.test(compact)) {
+      if (!labelNext) labelNext = abs;
+    }
+  }
+  const picked = relNext ?? labelNext;
+  if (picked && picked !== currentUrl) return picked;
+
+  // 列表页常见的 list.htm → list2.htm → list3.htm
+  const mm = /\/list(\d*)\.(?:s?html?|psp)(?=$|[?#])/i.exec(currentUrl);
+  if (mm) {
+    const next = mm[1] ? Number(mm[1]) + 1 : 2;
+    const built = currentUrl.replace(/\/list\d*\.(?:s?html?|psp)/i, `/list${next}.htm`);
+    if (built !== currentUrl) return built;
+  }
+  return null;
+}
+
+/** 通用分页列表枚举工具工厂。 */
+export function createWebListTool(): ToolDefinition {
+  return {
+    name: "web_list",
+    // 工具内部总预算 40s + 单页超时余量
+    timeoutMs: 55_000,
+    description:
+      "抓取一个栏目/公告/归档等分页列表页，自动沿「下一页」继续翻页，从每页抽取带日期的条目，可按 dateFrom/dateTo（YYYY-MM-DD，含端点）过滤并统计条数。" +
+      "返回 JSON：{count(区间内条数), pages, totalRows, earliest, latest, truncated, items:[{date,title}], hint}。" +
+      "适合「某栏目某时间段共发布多少条」「列出区间内条目」等需要翻多页统计的问题；单篇文章正文或表格仍用 web_fetch。",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "栏目/列表页的起始 URL（第一页）" },
+        dateFrom: { type: "string", description: "可选，起始日期 YYYY-MM-DD（含）" },
+        dateTo: { type: "string", description: "可选，结束日期 YYYY-MM-DD（含）" },
+        maxPages: { type: "number", description: `最多翻多少页，默认 ${LIST_DEFAULT_MAX_PAGES}，上限 ${LIST_HARD_MAX_PAGES}` },
+        maxItems: { type: "number", description: "items 最多返回多少条，默认 120，上限 300" },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+    async run(input, ctx) {
+      let startUrl: string;
+      try {
+        startUrl = str(input, "url");
+      } catch (err) {
+        return { content: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }), isError: true };
+      }
+      const startVerdict = ctx.scope.canFetchUrl(startUrl);
+      if (!startVerdict.allowed) return { content: `[scope] ${startVerdict.reason}`, isError: true };
+
+      const readDateArg = (key: string): { value?: string; error?: string } => {
+        const raw = typeof input[key] === "string" ? (input[key] as string).trim() : "";
+        if (!raw) return {};
+        const normalized = normalizeListDate(raw);
+        return normalized ? { value: normalized } : { error: `参数 ${key} 应为 YYYY-MM-DD 格式` };
+      };
+      const df = readDateArg("dateFrom");
+      const dt = readDateArg("dateTo");
+      if (df.error || dt.error) {
+        return { content: JSON.stringify({ error: df.error ?? dt.error }), isError: true };
+      }
+      if (df.value && dt.value && df.value > dt.value) {
+        return { content: JSON.stringify({ error: "dateFrom 不能晚于 dateTo" }), isError: true };
+      }
+      const dateFrom = df.value;
+      const dateTo = dt.value;
+      const maxPages = Math.min(Math.max(Math.trunc(num(input, "maxPages", LIST_DEFAULT_MAX_PAGES)), 1), LIST_HARD_MAX_PAGES);
+      const maxItems = Math.min(Math.max(Math.trunc(num(input, "maxItems", 120)), 1), 300);
+      const doFetch = ctx.fetch ?? fetch;
+      const started = Date.now();
+
+      const allRows: Array<{ date: string; title: string }> = [];
+      const seenRows = new Set<string>();
+      const seenPages = new Set<string>();
+      let current: string | null = startUrl;
+      let pages = 0;
+      let earliest = "";
+      let latest = "";
+      let order: "desc" | "asc" | "unknown" = "unknown";
+      let truncated = false;
+      let stopReason = "没有更多下一页";
+      let firstError = "";
+
+      while (current && pages < maxPages) {
+        if (Date.now() - started > LIST_TOTAL_BUDGET_MS) {
+          truncated = true;
+          stopReason = "时间预算用尽，已保留已翻页结果";
+          break;
+        }
+        const pageUrl = current;
+        if (seenPages.has(pageUrl)) {
+          stopReason = "分页链接形成环路";
+          break;
+        }
+        seenPages.add(pageUrl);
+        const verdict = ctx.scope.canFetchUrl(pageUrl);
+        if (!verdict.allowed) {
+          firstError = `分页 ${pageUrl} 不允许访问：${verdict.reason}`;
+          stopReason = "分页越出允许范围";
+          break;
+        }
+
+        pages++;
+        let resp: Response;
+        try {
+          resp = await fetchWithTimeout(
+            doFetch,
+            pageUrl,
+            {
+              headers: {
+                "user-agent": USER_AGENT,
+                accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "accept-language": "zh-CN,zh;q=0.9,en;q=0.6",
+              },
+              redirect: "follow",
+            },
+            LIST_PAGE_TIMEOUT_MS,
+            ctx.signal,
+          );
+        } catch (err) {
+          firstError = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+          stopReason = "页面请求失败";
+          break;
+        }
+        if (!resp.ok) {
+          firstError = `第 ${pages} 页 HTTP ${resp.status}`;
+          stopReason = "页面返回错误状态";
+          break;
+        }
+        const finalUrl = (resp.url || pageUrl).toString();
+        const finalVerdict = ctx.scope.canFetchUrl(finalUrl);
+        if (!finalVerdict.allowed) {
+          firstError = `重定向后的地址不允许访问：${finalVerdict.reason}`;
+          stopReason = "重定向越出允许范围";
+          break;
+        }
+        let buf: Buffer;
+        try {
+          buf = Buffer.from(await resp.arrayBuffer());
+        } catch (err) {
+          firstError = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+          stopReason = "读取页面失败";
+          break;
+        }
+        const contentType = resp.headers.get("content-type") ?? "text/html";
+        const html = decodeHtmlBytes(buf, contentType);
+        const pageRows = extractListRows(html.slice(0, 1_500_000));
+        if (pageRows.length === 0) {
+          if (pages === 1) {
+            firstError = "第一页未识别到带日期的列表条目，请确认 URL 是栏目/列表页";
+            stopReason = "无列表条目";
+          } else {
+            stopReason = "后续页无条目";
+          }
+          break;
+        }
+        if (order === "unknown" && pageRows.length >= 2) {
+          order = pageRows[0]!.date >= pageRows[pageRows.length - 1]!.date ? "desc" : "asc";
+        }
+        let pageMin = "9999-99-99";
+        let pageMax = "0000-00-00";
+        for (const row of pageRows) {
+          if (row.date < pageMin) pageMin = row.date;
+          if (row.date > pageMax) pageMax = row.date;
+          const key = `${row.date}|${row.title.toLowerCase()}`;
+          if (seenRows.has(key)) continue;
+          seenRows.add(key);
+          allRows.push(row);
+        }
+        if (!earliest || pageMin < earliest) earliest = pageMin;
+        if (!latest || pageMax > latest) latest = pageMax;
+
+        // 已越过日期区间（列表倒序：更早页只会更旧；正序：更后页只会更新）
+        if (order === "desc" && dateFrom && pageMin < dateFrom) {
+          stopReason = "已翻到起始日期之前";
+          break;
+        }
+        if (order === "asc" && dateTo && pageMax > dateTo) {
+          stopReason = "已翻到结束日期之后";
+          break;
+        }
+
+        const next = findNextListPage(html, finalUrl);
+        if (!next) {
+          stopReason = "没有更多下一页";
+          break;
+        }
+        current = next;
+        if (pages >= maxPages) {
+          truncated = true;
+          stopReason = `达到 maxPages=${maxPages}`;
+        }
+      }
+
+      const inRange =
+        dateFrom || dateTo
+          ? allRows.filter((r) => (!dateFrom || r.date >= dateFrom) && (!dateTo || r.date <= dateTo))
+          : allRows;
+      const sorted = [...inRange].sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1));
+      const items = sorted.slice(0, maxItems).map(({ date, title }) => ({ date, title }));
+      const payload: Record<string, unknown> = {
+        url: startUrl,
+        count: inRange.length,
+        totalRows: allRows.length,
+        pages,
+        earliest: earliest || null,
+        latest: latest || null,
+        order: order === "unknown" ? null : order,
+        dateFrom: dateFrom ?? null,
+        dateTo: dateTo ?? null,
+        truncated,
+        stopReason,
+        ...(firstError ? { error: firstError } : {}),
+        items,
+        ...(items.length < inRange.length ? { itemsTruncated: true, hint: `items 仅展示前 ${items.length}/${inRange.length} 条，count 为区间内完整统计。` } : {}),
+      };
+      if (allRows.length === 0) {
+        payload.hint = "未识别到列表条目：可确认起始 URL 是否为列表第一页（含日期列表），或改用 web_fetch 查看页面结构。";
+      }
+      return { content: JSON.stringify(payload), isError: false };
+    },
+  };
+}
+
 /** 渐进式披露：读取本题已抓网页的缓存全文，不重新联网。 */
 export function createWebReadTool(cache: PageCache): ToolDefinition {
   return {

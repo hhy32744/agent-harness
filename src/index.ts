@@ -52,6 +52,7 @@ export {
   webTools,
   fetchUrlTool,
   createFetchUrlTool,
+  createWebListTool,
   createWebReadTool,
   PageCache,
   extractLinksTool,

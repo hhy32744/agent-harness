@@ -80,6 +80,7 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
           "- 搜到多个候选页面需要同时预读时，可用 web_fetch(urls=[...]) 一次并行抓取（最多 5 个 URL，各页自动分配长度预算）；长页面只关心某几个关键词/字段时传 focus（人名、指标、日期、列名等），会按相关度节选最匹配的段落窗口。",
           "- 正文被截断且题面所需的关键数字/结论尚未出现时，可提高 maxBytes 重新抓取同一页面，并查看返回中的统计摘要。",
           "- web_fetch 返回 `truncated=true` 和 `nextOffset` 时，表示全文已缓存在本题内；请用 web_read(url, offset, limit) 继续读后续内容，不要重新抓同一 URL。",
+          "- 需要统计某栏目/列表页在日期区间内的条目数或逐条列出时，找到起始列表页后可直接调用 web_list(url, dateFrom, dateTo)：它会自动沿下一页翻页并汇总 count、earliest/latest 与 items，比人工逐页 web_fetch 更准且省轮次。",
           "- 答案在图片/图表里时，优先找到原图直链再用读图工具；读图结果要与题意、坐标轴或排名对应。",
         ]
       : []),
