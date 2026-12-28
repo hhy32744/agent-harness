@@ -89,14 +89,16 @@ export class FinalizeLLM implements LLMClient {
 
   /** 时间预算耗尽时强制收尾，不受轮次计数影响。 */
   async finalizeNow(req: ChatRequest, instruction: string = TIME_FINALIZE_INSTRUCTION): Promise<AssistantMessage> {
-    return this.finalize(req, instruction);
+    // 时间收尾只追问一次（最多两次模型调用）：单次推理调用可能要 35~50s，
+    // 三次追问容易在 165s 硬预算边缘被中止，导致平台 409「Token 用量尚未结算」。
+    return this.finalize(req, instruction, 1);
   }
 
-  private async finalize(req: ChatRequest, instruction: string): Promise<AssistantMessage> {
+  private async finalize(req: ChatRequest, instruction: string, maxRetriesOverride?: number): Promise<AssistantMessage> {
     const base: Message[] = [...req.messages, { role: "system", content: instruction }];
-    const maxRetries = this.opts.maxRetries ?? 2;
+    const maxRetries = maxRetriesOverride ?? this.opts.maxRetries ?? 2;
 
-    let reply = normalize(await this.inner.chat({ ...req, messages: base }));
+    let reply = normalize(await this.inner.chat({ ...req, messages: base, toolChoice: "none" }));
     for (let round = 0; round < maxRetries; round += 1) {
       if (reply.toolCalls.length === 0 && reply.content.trim() !== "") break;
       let retryMessages: Message[];
@@ -127,7 +129,7 @@ export class FinalizeLLM implements LLMClient {
           },
         ];
       }
-      reply = normalize(await this.inner.chat({ ...req, messages: retryMessages }));
+      reply = normalize(await this.inner.chat({ ...req, messages: retryMessages, toolChoice: "none" }));
     }
 
     if (reply.toolCalls.length > 0) {

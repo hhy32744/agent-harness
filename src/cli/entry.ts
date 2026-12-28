@@ -12,11 +12,26 @@ import { describeError } from "../types";
 
 loadDotEnv();
 
-main(process.argv.slice(2))
-  .then((code) => {
+const benchPrompt = process.argv[2] === "prompt" && process.argv.includes("--baseurl") && process.argv.includes("--key");
+
+function finish(code: number): void {
+  if (!benchPrompt) {
     process.exitCode = code;
-  })
+    return;
+  }
+  // 评测通道输出完结果块后必须立即退出：代理/keep-alive 连接可能让 Node 事件循环
+  // 多存活十几秒，Runner 等到 180s 会直接杀进程并报 409（本题 Token 用量异常或尚未结算）。
+  // 先写入一个空块，它的回调在之前的结果块全部刷出后触发，再强制退出。
+  try {
+    process.stdout.write("", () => process.exit(code));
+  } catch {
+    process.exit(code);
+  }
+}
+
+main(process.argv.slice(2))
+  .then(finish)
   .catch((err: unknown) => {
     process.stderr.write(`lingming: 未捕获异常：${describeError(err)}\n`);
-    process.exitCode = 1;
+    finish(1);
   });

@@ -68,7 +68,7 @@ export class OpenAICompatibleClient implements LLMClient {
               type: "function" as const,
               function: { name: t.name, description: t.description, parameters: t.parameters },
             })),
-            tool_choice: "auto" as const,
+            tool_choice: req.toolChoice ?? ("auto" as const),
           }
         : {}),
       temperature: this.opts.temperature,

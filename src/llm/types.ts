@@ -13,6 +13,11 @@ export interface ChatRequest {
    * 显式给 8000 才能稳定吐出结论。
    */
   maxTokens?: number;
+  /**
+   * 工具选择策略。收尾阶段用 "none"：保留 tools schema（避免网关漏出 DSML），
+   * 但明确禁止模型继续调用工具，保证一轮就给出正文答案。
+   */
+  toolChoice?: "auto" | "none" | "required";
 }
 
 /**

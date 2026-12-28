@@ -114,7 +114,10 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   // 预算从 runBench 一开始计算：预检、图片下载和 OCR 都算在题目的总时限内，
   // 避免预检拖很久后模型只剩很少时间（甚至还没进主循环就整题超时）。
   const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
-  const finalizeReserveMs = Math.min(35_000, Math.max(200, Math.floor(budgetMs * 0.22)));
+  // 时间预算留足收尾：推理模型单次调用 15~50s，时间收尾最多两轮（首轮 + 一次追问）。
+  // 预留约 70%（上限 120s），约 50s 就停止常规检索并收尾，保证最慢两轮也能在 165s 前结束；
+  // 绝不能在硬超时杀掉在途模型请求，否则平台会报 409「Token 用量异常或尚未结算」。
+  const finalizeReserveMs = Math.min(120_000, Math.max(200, Math.floor(budgetMs * 0.70)));
   const finalizeAtMs = started + Math.max(0, budgetMs - finalizeReserveMs);
 
   // 每题独立的搜索缓存：同题内重复查询省额度，换题必须清空，防止串题或捏造引用。
@@ -349,7 +352,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     } else {
       try {
         const ocr = await ocrImages(imageLoad.images, baseLlm, {
-          timeoutMs: Math.min(intOr(env.LINGMING_BENCH_OCR_MS, 25_000), ocrLeft),
+          timeoutMs: Math.min(intOr(env.LINGMING_BENCH_OCR_MS, 12_000), ocrLeft),
         });
         ocrInjection = buildOcrInjection(ocr);
         const okCount = ocr.filter((r) => r.ok).length;
@@ -582,7 +585,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
           session,
           llm: visionLlm,
           signal: controller.signal,
-          timeoutMs: Math.max(800, Math.min(20_000, remainingMs - 800)),
+          timeoutMs: Math.max(800, Math.min(20_000, remainingMs - 5_000)),
         });
         if (refined.used) {
           prepared = refined.text;
