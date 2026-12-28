@@ -106,6 +106,8 @@ export const DUCKDUCKGO_ENDPOINT = "https://html.duckduckgo.com/html/";
 export const TAVILY_ENDPOINT = "https://api.tavily.com/search";
 /** Firecrawl 搜索 API（v2）：返回结构化 JSON，需要 key（`fc-` 前缀） */
 export const FIRECRAWL_ENDPOINT = "https://api.firecrawl.dev/v2/search";
+/** DeepSeek 官方 tools 搜索接口（可选；需显式配置 LINGMING_DEEPSEEK_TOOLS_KEY） */
+export const DEEPSEEK_SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search";
 /**
  * 神马搜索（阿里 / UC）：移动端结果页，模板类名带 `qk-` 前缀。
  *
@@ -140,7 +142,7 @@ const BROWSER_UA =
 const MOBILE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 
-export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "toutiao" | "duckduckgo" | "tavily" | "firecrawl" | "custom";
+export type SearchProvider = "so" | "shenma" | "quark" | "bing" | "baidu" | "toutiao" | "duckduckgo" | "tavily" | "firecrawl" | "deepseek" | "custom";
 
 export interface SearchHit {
   title: string;
@@ -159,6 +161,8 @@ export interface WebSearchOptions {
   apiKeys?: string[];
   /** Firecrawl API key（`fc-` 前缀）；不传则取 LINGMING_FIRECRAWL_KEY */
   firecrawlKey?: string;
+  /** DeepSeek 官方 tools 接口 key（可选）；不传则取 LINGMING_DEEPSEEK_TOOLS_KEY */
+  deepseekKey?: string;
   /** 百度 Cookie（`BAIDUID=...; ...`）；不传则取 LINGMING_BAIDU_COOKIE。
    *  无 cookie 时百度稳定撞「安全验证」跳转，带浏览器 cookie 才能返回结果。 */
   baiduCookie?: string;
@@ -215,6 +219,37 @@ export function parseTavilyJson(json: unknown, limit: number): SearchHit[] {
     .sort((a, b) => b.score - a.score || a.i - b.i)
     .slice(0, limit)
     .map((s) => s.hit);
+}
+
+/** DeepSeek 官方搜索响应：{results:[{title,url,summary,content,...}]} */
+export function parseDeepSeekJson(json: unknown, limit: number): SearchHit[] {
+  if (!json || typeof json !== "object") return [];
+  const raw = json as { results?: unknown; data?: { results?: unknown } };
+  const results = Array.isArray(raw.results) ? raw.results : Array.isArray(raw.data?.results) ? raw.data.results : [];
+  const hits: SearchHit[] = [];
+  for (const item of results) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as {
+      title?: unknown;
+      url?: unknown;
+      summary?: unknown;
+      content?: unknown;
+      snippet?: unknown;
+      description?: unknown;
+    };
+    const url = typeof r.url === "string" ? r.url : "";
+    if (!/^https?:\/\//i.test(url)) continue;
+    const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "无标题";
+    const snippetSource =
+      (typeof r.summary === "string" && r.summary) ||
+      (typeof r.content === "string" && r.content) ||
+      (typeof r.snippet === "string" && r.snippet) ||
+      (typeof r.description === "string" && r.description) ||
+      "";
+    hits.push({ title, url, snippet: snippetSource.slice(0, 1500) });
+    if (hits.length >= limit) break;
+  }
+  return hits;
 }
 
 /**
@@ -989,6 +1024,7 @@ function planFor(provider: SearchProvider, options: {
   endpoint?: string;
   apiKey?: string;
   firecrawlKey?: string;
+  deepseekKey?: string;
   baiduCookie?: string;
   userAgent: string;
   parse?: (html: string, limit: number) => SearchHit[];
@@ -1119,6 +1155,18 @@ function planFor(provider: SearchProvider, options: {
           ...(options.firecrawlKey ? { authorization: `Bearer ${options.firecrawlKey}` } : {}),
         },
       };
+    case "deepseek":
+      return {
+        provider,
+        endpoint: DEEPSEEK_SEARCH_ENDPOINT,
+        method: "POST",
+        url: () => DEEPSEEK_SEARCH_ENDPOINT,
+        headers: {
+          "content-type": "application/json",
+          "user-agent": ua,
+          ...(options.deepseekKey ? { authorization: `Bearer ${options.deepseekKey}` } : {}),
+        },
+      };
     case "custom":
     default: {
       const endpoint = options.endpoint ?? DEFAULT_SEARCH_ENDPOINT;
@@ -1147,6 +1195,7 @@ export function normalizeProvider(raw: string | undefined): SearchProvider | "au
   if (v === "ddg" || v === "duckduckgo" || v === "duck") return "duckduckgo";
   if (v === "tavily") return "tavily";
   if (v === "firecrawl" || v === "fc") return "firecrawl";
+  if (v === "deepseek" || v === "ds") return "deepseek";
   if (v === "custom" || v === "html") return "custom";
   return "auto";
 }
@@ -1219,6 +1268,7 @@ export function resolveSearchChain(input: {
   endpoint?: string;
   apiKey?: string;
   firecrawlKey?: string;
+  deepseekKey?: string;
 }): SearchProvider[] {
   if (input.endpoint) return ["custom"];
   const provider = input.provider ?? "auto";
@@ -1245,6 +1295,9 @@ export function resolveSearchChain(input: {
   const apiBackends: SearchProvider[] = [];
   // 开启 API 搜索时，把已配置凭据的 API 后端作为优先路径；显式 provider 仍可单独指定。
   if (input.apiKey) apiBackends.push("tavily");
+  // DeepSeek 官方 tools 接口只在明确配置了 LINGMING_DEEPSEEK_TOOLS_KEY 时加入，
+  // 不拿平台下发的模型 key 冒险调用（该 key 未必支持 tools endpoint）。
+  if (input.deepseekKey) apiBackends.push("deepseek");
   // Firecrawl 按 credit 计费且当前额度紧张：只有显式打开 LINGMING_ENABLE_FIRECRAWL_SEARCH=1
   // 才加入自动 API 链（或显式 provider=firecrawl），避免启用 Tavily 时顺带消耗 Firecrawl 额度。
   if (input.firecrawlKey && ALLOW_FIRECRAWL_PROVIDER()) apiBackends.push("firecrawl");
@@ -1280,6 +1333,7 @@ export interface AttemptInput {
   endpoint?: string;
   apiKey?: string;
   firecrawlKey?: string;
+  deepseekKey?: string;
   baiduCookie?: string;
   parse?: (html: string, limit: number) => SearchHit[];
   signal?: AbortSignal;
@@ -1374,6 +1428,7 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
     endpoint: input.endpoint,
     apiKey: input.apiKey,
     firecrawlKey: input.firecrawlKey,
+    deepseekKey: input.deepseekKey,
     baiduCookie: effectiveBaiduCookie,
     userAgent: input.userAgent,
     parse: input.parse,
@@ -1445,7 +1500,19 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
               signal: controller.signal,
               redirect: "follow",
             })
-          : await input.fetchImpl(plan.url(input.query, input.page), {
+          : input.name === "deepseek"
+            ? await input.fetchImpl(plan.endpoint, {
+                method: "POST",
+                headers: plan.headers,
+                body: JSON.stringify({
+                  query: input.query,
+                  count: input.limit,
+                  need_content: true,
+                }),
+                signal: controller.signal,
+                redirect: "follow",
+              })
+            : await input.fetchImpl(plan.url(input.query, input.page), {
               method: "GET",
               headers: plan.headers,
               signal: controller.signal,
@@ -1459,8 +1526,13 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
     const body = await resp.text();
     // HTTP 200 但 body 是空的：实测 www.bing.com 常态如此，严格说不是"没解析出结果"，
     // 而是这次请求根本没拿到页面，错误信息要如实说，模型才知道该换后端而不是换关键词。
-    // 只对 HTML 后端做空页面判定：Tavily/Firecrawl 是 JSON，结果少的时候本来就可能只有几十字节
-    if (input.name !== "tavily" && input.name !== "firecrawl" && body.trim().length < 64) {
+    // 只对 HTML 后端做空页面判定：Tavily/Firecrawl/DeepSeek 是 JSON，结果少的时候本来就可能只有几十字节
+    if (
+      input.name !== "tavily" &&
+      input.name !== "firecrawl" &&
+      input.name !== "deepseek" &&
+      body.trim().length < 64
+    ) {
       return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: `返回空页面（${body.length} 字节）` };
     }
     if (plan.blockedBy?.test(body.slice(0, 20000))) {
@@ -1505,6 +1577,13 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
       try {
         const json = JSON.parse(body);
         hits = parseFirecrawlJson(json, input.limit).slice(0, input.limit);
+      } catch {
+        return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
+      }
+    } else if (input.name === "deepseek") {
+      try {
+        const json = JSON.parse(body);
+        hits = parseDeepSeekJson(json, input.limit).slice(0, input.limit);
       } catch {
         return { provider: input.name, hits: [], coverage: 0, ms: Date.now() - started, reason: "返回的不是合法 JSON" };
       }
@@ -1765,6 +1844,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       : collectTavilyKeys(process.env, options.apiKey);
   const apiKey = tavilyKeys[0];
   const firecrawlKey = options.firecrawlKey ?? process.env.LINGMING_FIRECRAWL_KEY;
+  const deepseekKey = options.deepseekKey ?? process.env.LINGMING_DEEPSEEK_TOOLS_KEY;
   const baiduCookie = options.baiduCookie ?? process.env.LINGMING_BAIDU_COOKIE;
   const fetchImpl = options.fetchImpl ?? fetch;
   const userAgent = options.userAgent ?? BROWSER_UA;
@@ -1859,6 +1939,8 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
   // Firecrawl 同样按凭据/额度级错误熔断（401/402/403/429），与 Tavily 同套策略
   let firecrawlBlocked: string | undefined;
   const FIRECRAWL_FATAL = /^HTTP (401|402|403|429)\b/;
+  let deepseekBlocked: string | undefined;
+  const DEEPSEEK_FATAL = /^HTTP (401|402|403|429|432)\b/;
 
   /**
    * 被反爬拦过的引擎，本次运行内不再尝试。
@@ -1902,12 +1984,15 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
             "toutiao",
             "duckduckgo",
             ...(ALLOW_FIRECRAWL_PROVIDER() ? ["firecrawl"] : []),
+            ...(deepseekKey ? ["deepseek"] : []),
           ],
-          description: ALLOW_FIRECRAWL_PROVIDER()
-            ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
-            : DISABLE_SO()
-              ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing"
-              : "搜索后端，默认 auto；中文冷门问题用 so（360）/baidu/toutiao，英文技术资料用 bing",
+          description:
+            (ALLOW_FIRECRAWL_PROVIDER()
+              ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing；免费引擎被反爬或结果质量低时可用 firecrawl（外部搜索，额度有限）"
+              : DISABLE_SO()
+                ? "搜索后端，默认 auto；中文问题用 baidu/toutiao，英文技术资料用 bing"
+                : "搜索后端，默认 auto；中文冷门问题用 so（360）/baidu/toutiao，英文技术资料用 bing") +
+            (deepseekKey ? "；可选 provider=deepseek 使用 DeepSeek 官方搜索" : ""),
         },
       },
       required: [],
@@ -2017,16 +2102,23 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         endpoint,
         apiKey,
         firecrawlKey,
+        deepseekKey,
       });
       const alive = (p: SearchProvider) =>
         !(p === "tavily" && tavilyBlocked) &&
         !(p === "firecrawl" && firecrawlBlocked) &&
+        !(p === "deepseek" && deepseekBlocked) &&
         !blockedEngines.has(p);
       let chain = fullChain.filter(alive);
       if (chain.length === 0) {
         // 全被熔断：风控通常会自动解除，宁可再试一次也不要直接返回空
         blockedEngines.clear();
-        chain = fullChain.filter((p) => !(p === "tavily" && tavilyBlocked) && !(p === "firecrawl" && firecrawlBlocked));
+        chain = fullChain.filter(
+          (p) =>
+            !(p === "tavily" && tavilyBlocked) &&
+            !(p === "firecrawl" && firecrawlBlocked) &&
+            !(p === "deepseek" && deepseekBlocked),
+        );
       }
       const started = Date.now();
       ctx.logger("search.start", { query, limit, providers: chain, minCoverage });
@@ -2049,6 +2141,12 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
       if (chain.includes("firecrawl") && !firecrawlKey) {
         return {
           content: "[search] 已选 firecrawl 后端但缺少 API key：请设置 LINGMING_FIRECRAWL_KEY，或改用 auto / so / bing。",
+          isError: true,
+        };
+      }
+      if (chain.includes("deepseek") && !deepseekKey) {
+        return {
+          content: "[search] 已选 deepseek 后端但缺少 API key：请设置 LINGMING_DEEPSEEK_TOOLS_KEY，或改用 auto / so / bing。",
           isError: true,
         };
       }
@@ -2075,6 +2173,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           endpoint,
           apiKey,
           firecrawlKey,
+          deepseekKey,
           baiduCookie,
           parse: options.parse,
           signal: ctx.signal,
@@ -2108,7 +2207,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
        * 成功就返回，不再并行打 HTML 引擎（省 token、也彻底绕开证书 bug）；只有 API 后端
        * 全部失败（额度/限流/熔断）时才回退并行打 HTML 引擎兜底。
        */
-      const apiBackends = chain.filter((p) => p === "tavily" || p === "firecrawl");
+      const apiBackends = chain.filter((p) => p === "tavily" || p === "firecrawl" || p === "deepseek");
       let outcomes: SearchAttempt[];
       if (apiBackends.length > 0) {
         // 并行打所有 API 后端（Tavily + Firecrawl），互不阻塞，结果统一进 outcomes 合并
@@ -2135,9 +2234,13 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               firecrawlBlocked = a.reason;
               ctx.logger("search.firecrawl.disabled", { reason: a.reason });
             }
+            if (a.reason && DEEPSEEK_FATAL.test(a.reason) && a.provider === "deepseek" && !deepseekBlocked) {
+              deepseekBlocked = a.reason;
+              ctx.logger("search.deepseek.disabled", { reason: a.reason });
+            }
           }
           // 回退并行打 HTML 引擎
-          const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl");
+          const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl" && p !== "deepseek");
           outcomes = await Promise.all(
             htmlChain.map((name) => attemptOne(name, query)),
           );
@@ -2173,6 +2276,11 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         firecrawlBlocked = deadFirecrawl.reason;
         ctx.logger("search.firecrawl.disabled", { reason: deadFirecrawl.reason });
       }
+      const deadDeepseek = outcomes.find((o) => o.provider === "deepseek" && o.reason && DEEPSEEK_FATAL.test(o.reason));
+      if (deadDeepseek && !deepseekBlocked) {
+        deepseekBlocked = deadDeepseek.reason;
+        ctx.logger("search.deepseek.disabled", { reason: deadDeepseek.reason });
+      }
       // 第二页：同一后端的补充召回，既不算变体（不降权）也不构成跨引擎共识
       const deepHits = deepOutcomes
         .filter((r) => r.hits.length > 0)
@@ -2198,6 +2306,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               p !== "custom" &&
               p !== "tavily" &&
               p !== "firecrawl" &&
+              p !== "deepseek" &&
               !blockedEngines.has(p) &&
               !(p === "so" && SO_VIA_FIRECRAWL()),
           )

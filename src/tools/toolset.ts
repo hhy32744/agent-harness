@@ -39,6 +39,8 @@ export interface ToolsetOptions {
   searchApiKeys?: string[];
   /** Firecrawl API key（`fc-` 前缀）；显式传入时优先于环境变量 LINGMING_FIRECRAWL_KEY */
   searchFirecrawlKey?: string;
+  /** DeepSeek 官方 tools 搜索接口 key（可选）；显式传入时优先于 LINGMING_DEEPSEEK_TOOLS_KEY */
+  searchDeepseekKey?: string;
   /** 百度 Cookie；显式传入时优先于环境变量 LINGMING_BAIDU_COOKIE */
   searchBaiduCookie?: string;
   /** 便于测试注入 fetch */
@@ -47,6 +49,10 @@ export interface ToolsetOptions {
   searchCache?: boolean;
   /** 本题级网页缓存；web_fetch 与 web_read 共享 */
   pageCache?: PageCache;
+  /** 抓取回退用的 Tavily key 池（显式传入时优先于环境变量） */
+  fetchTavilyKeys?: string[];
+  /** 抓取回退用的 DeepSeek 官方 tools key（可选） */
+  fetchDeepseekKey?: string;
 }
 
 export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, options: ToolsetOptions = {}): ToolDefinition[] {
@@ -62,6 +68,7 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
             apiKey: options.searchApiKey,
             apiKeys: options.searchApiKeys,
             firecrawlKey: options.searchFirecrawlKey,
+            deepseekKey: options.searchDeepseekKey,
             baiduCookie: options.searchBaiduCookie,
             fetchImpl: options.fetchImpl,
             cache: options.searchCache,
@@ -69,7 +76,12 @@ export function createToolset(names: readonly string[] = DEFAULT_TOOL_NAMES, opt
         );
         break;
       case "web_fetch":
-        tools.push(createFetchUrlTool(pageCache));
+        tools.push(
+          createFetchUrlTool(pageCache, {
+            tavilyKeys: options.fetchTavilyKeys,
+            deepseekKey: options.fetchDeepseekKey,
+          }),
+        );
         break;
       case "web_read":
         tools.push(createWebReadTool(pageCache));

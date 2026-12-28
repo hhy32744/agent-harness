@@ -26,6 +26,7 @@ export {
   parseDuckDuckGoHtml,
   parseQkHtml,
   parseTavilyJson,
+  parseDeepSeekJson,
   parseFirecrawlJson,
   hitCoverage,
   coverageOf,

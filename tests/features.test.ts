@@ -22,6 +22,7 @@ import {
   createWebSearchTool,
   clearSearchCache,
   collectTavilyKeys,
+  resolveSearchChain,
   ScriptedLLM,
   ToolRegistry,
   Scope,
@@ -650,6 +651,54 @@ test("Tavily 多 key 池：首个 key 额度耗尽（432）自动切换下一个
   const r2 = await tool.run({ query: "测试查询二" }, ctx);
   assert.equal((JSON.parse(r2.content) as { count: number }).count, 1);
   assert.deepEqual(usedKeys, ["dead-key", "good-key", "good-key"], "已失效的 key 后续不再请求");
+});
+
+test("DeepSeek 官方搜索（可选）：显式 provider=deepseek 时携带 need_content 并解析结果", async () => {
+  clearSearchCache();
+  let seenUrl = "";
+  let seenAuth = "";
+  let seenBody = "";
+  const tool = createWebSearchTool({
+    provider: "deepseek",
+    deepseekKey: "ds-test-key",
+    fetchImpl: (async (url: string | URL, init?: RequestInit) => {
+      seenUrl = String(url);
+      seenAuth = (init?.headers as Record<string, string>)?.authorization ?? "";
+      seenBody = String(init?.body ?? "");
+      return new Response(
+        JSON.stringify({
+          results: [
+            { title: "DeepSeek 结果", url: "https://example.org/ds", summary: "摘要内容", content: "正文内容" },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as unknown as typeof fetch,
+  });
+  const ctx = { scope: new Scope(), sessionId: "s", logger: () => {} };
+  const out = await tool.run({ query: "测试 DeepSeek 搜索", limit: 3 }, ctx);
+  assert.equal(out.isError, undefined);
+  assert.equal(seenUrl, "https://api.deepseek.com/v1/tools/search");
+  assert.equal(seenAuth, "Bearer ds-test-key");
+  assert.match(seenBody, /"need_content":true/);
+  const payload = JSON.parse(out.content) as { count: number; results: Array<{ title: string; snippet: string }> };
+  assert.equal(payload.count, 1);
+  assert.equal(payload.results[0]!.title, "DeepSeek 结果");
+  assert.match(payload.results[0]!.snippet, /摘要内容/);
+});
+
+test("DeepSeek 官方搜索默认不进自动链，仅在显式配置 key 且开启 API 搜索时加入", () => {
+  const old = process.env.LINGMING_ENABLE_API_SEARCH;
+  process.env.LINGMING_ENABLE_API_SEARCH = "1";
+  try {
+    const withKey = resolveSearchChain({ provider: "auto", query: "测试查询", deepseekKey: "ds-key" });
+    assert.equal(withKey[0], "deepseek");
+    const withoutKey = resolveSearchChain({ provider: "auto", query: "测试查询" });
+    assert.equal(withoutKey.includes("deepseek"), false);
+  } finally {
+    if (old === undefined) delete process.env.LINGMING_ENABLE_API_SEARCH;
+    else process.env.LINGMING_ENABLE_API_SEARCH = old;
+  }
 });
 
 test("Tavily 多 key 池：非凭据级失败（503）也换下一个 key 重试", async () => {

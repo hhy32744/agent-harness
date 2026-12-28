@@ -17,7 +17,7 @@ import type { LLMClient } from "../llm/types";
 import type { Scope } from "../scope";
 import type { Session, SessionEvent } from "../session";
 import type { ToolRegistry } from "../tools/registry";
-import type { TokenUsage } from "../types";
+import type { TokenUsage, Message } from "../types";
 import { describeError } from "../types";
 
 export type LoopStatus = "completed" | "max_turns" | "tool_budget" | "aborted" | "error";
@@ -48,6 +48,8 @@ export interface LoopDeps {
    * 不传时回退 llm。
    */
   toolLlm?: LLMClient;
+  /** 可选：发给模型前的消息视图预处理（如上下文压缩）；不得修改 session 原始轨迹 */
+  prepareMessages?: (messages: Message[]) => Message[];
   /** 评测模式：禁止零工具直接作答，至少调用一次工具后才允许收尾 */
   requireToolCall?: boolean;
   /** 事件外抛，CLI 用来实时打印，测试用来断言 */
@@ -74,6 +76,8 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
     onEvent?.(event);
     return event;
   };
+  const modelView = (messages: Message[]): Message[] =>
+    deps.prepareMessages ? deps.prepareMessages(messages) : messages;
 
   try {
     while (turns < maxTurns) {
@@ -86,7 +90,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
 
       // 每轮都重新取 specs：工具集可以在运行中被上层调整
       const assistant = await llm.chat({
-        messages: [...session.messages],
+        messages: modelView([...session.messages]),
         tools: registry.specs(),
         signal,
       });
@@ -226,7 +230,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
       },
     ];
     let lastChance = await llm.chat({
-      messages: [...session.messages, ...finalMessages],
+      messages: [...modelView([...session.messages]), ...finalMessages],
       tools: [],
       signal,
     });
@@ -234,7 +238,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
     for (let retry = 0; retry < 2 && lastChance.content.trim() === "" && !signal?.aborted; retry += 1) {
       lastChance = await llm.chat({
         messages: [
-          ...session.messages,
+          ...modelView([...session.messages]),
           ...finalMessages,
           { role: "assistant", content: "（上一轮没有输出正文）", toolCalls: [] },
           { role: "user", content: "现在直接输出最终答案正文，第一句就是结论，不要再只写思考过程。" },

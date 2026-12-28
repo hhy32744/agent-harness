@@ -23,6 +23,15 @@ import { TraceWriter } from "../src/bench/trace";
 import { buildBenchSystemPrompt } from "../src/bench/prompt";
 import { DEFAULT_FETCH_DENY, capFetchPerHost, capSearchQueries, capToolCalls, isHostDenied } from "../src/bench/tools";
 import { compactBenchAnswer, confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
+import { compactMessages } from "../src/bench/compaction";
+import {
+  buildRefineInstruction,
+  detectFormatRequirements,
+  extractEvidence,
+  findUnsupportedNumbers,
+  isPlaceholderAnswer,
+  validateAnswerFormat,
+} from "../src/bench/postprocess";
 import { clearSearchCache, createWebSearchTool } from "../src/tools/builtin/websearch";
 import { Scope, createWebListTool } from "../src";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
@@ -1017,7 +1026,7 @@ test("compactBenchAnswer：保留换行/表格/不确定性字段，只裁剪尾
   assert.equal(compactBenchAnswer(fields), fields, "短来源字段本身可能是答案，不应误删");
 });
 
-test("compactBenchAnswer：超长单段说明压缩时保留 hedge 字段与带数字结论", () => {
+test("compactBenchAnswer：超长单段说明压缩时去掉首句后的无数字 hedge，保留带数字结论", () => {
   const long =
     "结论：申报截止时间是2024年9月30日。" +
     "背景说明".repeat(80) +
@@ -1025,7 +1034,7 @@ test("compactBenchAnswer：超长单段说明压缩时保留 hedge 字段与带�
   const out = compactBenchAnswer(long);
   assert.ok(out.length < long.length);
   assert.match(out, /2024年9月30日/);
-  assert.match(out, /无法确认该日期是否包含补赛安排/);
+  assert.doesNotMatch(out, /无法确认该日期是否包含补赛安排/);
   assert.match(out, /42/);
 });
 
@@ -1219,4 +1228,156 @@ test("web_list：Scope deniedHosts 拦截起始页与重定向后的禁用主机
   assert.equal(redirected.isError, true);
   const payload = JSON.parse(redirected.content) as { error?: string };
   assert.match(payload.error ?? "", /不允许访问/);
+});
+
+// ---------------------------------------------------------------- 提交前校验 / 上下文压缩
+
+test("postprocess：占位式答复识别、格式校验与无证据数字提取", () => {
+  assert.equal(isPlaceholderAnswer(""), true);
+  assert.equal(isPlaceholderAnswer("任务超时，未能在预算内给出最终答复。"), true);
+  assert.equal(isPlaceholderAnswer("（未能在限定轮次内得出结论）"), true);
+  assert.equal(isPlaceholderAnswer("答案是 42"), false);
+
+  const tableReq = detectFormatRequirements("请以 Markdown 表格输出，包含列名：项目、数值");
+  assert.equal(tableReq.table, true);
+  assert.equal(validateAnswerFormat("答案：42", tableReq).length, 1);
+  assert.deepEqual(
+    validateAnswerFormat("| 项目 | 数值 |\n| --- | --- |\n| 答案 | 42 |", tableReq),
+    [],
+  );
+
+  const jsonReq = detectFormatRequirements("请只输出 JSON 格式的结果");
+  assert.equal(jsonReq.json, true);
+  assert.equal(validateAnswerFormat('{"a": 1}', jsonReq).length, 0);
+  assert.equal(validateAnswerFormat("结果是 a=1", jsonReq).length, 1);
+
+  const evidence = extractEvidence([
+    { role: "user", content: "题目提到 2024 年" },
+    { role: "tool", toolCallId: "t", name: "web_fetch", content: "共 12,345 人，最大 103 岁", isError: false },
+    { role: "assistant", content: "这是模型自己写的 99999", toolCalls: [] },
+  ]);
+  assert.deepEqual(findUnsupportedNumbers("2024 年共 12345 人，最小 103 岁，约 77777 人", evidence), ["77777"]);
+
+  const instruction = buildRefineInstruction({
+    draft: "答案 98765",
+    formatIssues: ["缺少表格"],
+    unsupportedNumbers: ["98765"],
+    format: tableReq,
+  });
+  assert.match(instruction, /Markdown 表格/);
+  assert.match(instruction, /98765/);
+});
+
+test("compactMessages：旧工具结果裁剪并保留表格/日期行，最近3条、system/user 与 toolCalls 不动", () => {
+  const oldBody = `${"开头".repeat(1600)}\n| 字段 | 数值 |\n| --- | --- |\n| 日期 | 2024-09-01 |\n${"尾部".repeat(600)}`;
+  const recent = "最近结果".repeat(1000);
+  const input: Message[] = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "question" },
+    { role: "tool", toolCallId: "t1", name: "web_fetch", content: oldBody, isError: false },
+    { role: "tool", toolCallId: "t2", name: "web_fetch", content: recent, isError: false },
+    { role: "tool", toolCallId: "t3", name: "web_fetch", content: recent, isError: false },
+    { role: "tool", toolCallId: "t4", name: "web_fetch", content: recent, isError: false },
+    { role: "assistant", content: "中间推理".repeat(400), toolCalls: [{ id: "c1", name: "web_search", args: {} }] },
+  ];
+  const snapshot = input.map((m) => ({ ...m }));
+  const out = compactMessages(input);
+  assert.equal(out[0], input[0]);
+  assert.equal(out[1], input[1]);
+  const old = out[2]!;
+  assert.equal(old.role, "tool");
+  assert.ok(old.content.length < oldBody.length);
+  assert.match(old.content, /2024-09-01/);
+  assert.equal((old as { toolCallId?: string }).toolCallId, "t1");
+  assert.equal(out[3]!.content, recent, "最近 3 条工具结果完整保留");
+  const assistant = out[6]!;
+  assert.equal(assistant.role, "assistant");
+  assert.ok(assistant.content.length < 1300);
+  assert.equal(assistant.toolCalls.length, 1, "截断 assistant 文本时保留 toolCalls");
+  assert.equal(input[2]!.content, oldBody, "不修改原始 session 消息");
+  assert.equal(input[6]!.content, snapshot[6]!.content);
+});
+
+test("runBench：格式不合规且有无证据数字时，触发一次合并修正并更新最终答案", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-refine-"));
+  try {
+    const calls: Array<{ messages: Message[]; tools?: unknown[] }> = [];
+    let n = 0;
+    const llm = {
+      name: "scripted-refine",
+      chat: async (req: { messages: Message[]; tools?: unknown[] }) => {
+        calls.push(req);
+        n += 1;
+        if (n === 1) {
+          return {
+            role: "assistant" as const,
+            content: "",
+            toolCalls: [{ id: "c1", name: "write_file", args: { path: "12345.txt", text: "x" } }],
+          };
+        }
+        if (n === 2) return { role: "assistant" as const, content: "答案是 98765", toolCalls: [] };
+        return {
+          role: "assistant" as const,
+          content: "| 项目 | 数值 |\n| --- | --- |\n| 答案 | 12345 |",
+          toolCalls: [],
+        };
+      },
+    };
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      model: "test-model",
+      task: "请以 Markdown 表格输出答案，包含列名：项目、数值。",
+      cwd,
+      llm: llm as never,
+      timeoutMs: 30_000,
+      log: () => {},
+    });
+    assert.equal(n, 3);
+    assert.match(result.answer, /\| 项目 \| 数值 \|/);
+    assert.match(result.answer, /12345/);
+    assert.doesNotMatch(result.answer, /98765/);
+    const refineMessages = calls[2]!.messages;
+    const instruction = refineMessages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    assert.match(instruction, /没有在工具证据中出现/);
+    assert.match(instruction, /98765/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("runBench：提交前修正失败时保留原草稿，不把答案覆盖成空", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-refine-fail-"));
+  try {
+    let n = 0;
+    const llm = {
+      name: "scripted-refine-fail",
+      chat: async () => {
+        n += 1;
+        if (n === 1) {
+          return {
+            role: "assistant" as const,
+            content: "",
+            toolCalls: [{ id: "c1", name: "write_file", args: { path: "12345.txt", text: "x" } }],
+          };
+        }
+        if (n === 2) return { role: "assistant" as const, content: "答案是 12345", toolCalls: [] };
+        throw new Error("refine network down");
+      },
+    };
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      model: "test-model",
+      task: "请以 Markdown 表格输出答案，包含列名：项目、数值。",
+      cwd,
+      llm: llm as never,
+      timeoutMs: 30_000,
+      log: () => {},
+    });
+    assert.equal(n, 3);
+    assert.equal(result.answer, "答案是 12345");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

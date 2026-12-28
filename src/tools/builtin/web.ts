@@ -10,6 +10,7 @@ import type { ContentPart } from "../../types";
 import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks, htmlToText, selectFocusExcerpt } from "./html";
 import { readNumber as num, readString as str, stripTags } from "./params";
 import { analyzeLineChartPng } from "./chart-pixels";
+import { collectTavilyKeys } from "./websearch";
 import {
   PageCache,
   type CachedLink,
@@ -319,18 +320,107 @@ async function scrapeWithJinaReader(
   }
 }
 
-/** 外部渲染/阅读通道：默认 Jina Reader；Firecrawl 仅在显式允许时优先调用（控制额度）。 */
+/** DeepSeek 官方 fetch 接口（可选；需显式配置 LINGMING_DEEPSEEK_TOOLS_KEY）。 */
+async function scrapeWithDeepSeekFetch(
+  url: string,
+  doFetch: typeof fetch,
+  signal?: AbortSignal,
+  key?: string,
+): Promise<string | null> {
+  if (!key) return null;
+  try {
+    const resp = await fetchWithTimeout(
+      doFetch,
+      "https://api.deepseek.com/v1/tools/fetch",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+        body: JSON.stringify({ url }),
+      },
+      12_000,
+      signal,
+    );
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { content?: string };
+    const content = (json?.content ?? "").trim();
+    if (!content || (looksBlocked(content) && content.length < 4000)) return null;
+    return content;
+  } catch {
+    return null;
+  }
+}
+
+/** Tavily Extract：直连/渲染失败或被反爬拦截时的服务端正文提取（支持多 key 轮换）。 */
+async function scrapeWithTavilyExtract(
+  url: string,
+  doFetch: typeof fetch,
+  signal?: AbortSignal,
+  explicitKeys?: string[],
+): Promise<string | null> {
+  if (process.env.LINGMING_ENABLE_TAVILY_EXTRACT === "0") return null;
+  const keys = explicitKeys ?? collectTavilyKeys(process.env);
+  for (const key of keys) {
+    if (signal?.aborted) return null;
+    try {
+      const resp = await fetchWithTimeout(
+        doFetch,
+        "https://api.tavily.com/extract",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+          body: JSON.stringify({ urls: [url], extract_depth: "advanced", timeout: 12 }),
+        },
+        12_000,
+        signal,
+      );
+      if (!resp.ok) {
+        // 鉴权/额度类错误才换下一个 key；其余错误直接结束，避免浪费额度。
+        if ([401, 402, 403, 429, 432].includes(resp.status)) continue;
+        return null;
+      }
+      const json = (await resp.json()) as {
+        results?: Array<{ url?: string; raw_content?: string; content?: string }>;
+        failed_results?: Array<{ error?: string }>;
+      };
+      const item = Array.isArray(json?.results) ? json.results[0] : undefined;
+      const content = (item?.raw_content ?? item?.content ?? "").trim();
+      if (content && !(looksBlocked(content) && content.length < 4000)) return content;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** 外部渲染/阅读通道：Firecrawl（显式允许时）→ DeepSeek Fetch → Tavily Extract → Jina Reader 最后兜底。 */
 async function scrapeWithFallback(
   url: string,
   doFetch: typeof fetch,
   signal?: AbortSignal,
-  opts: { onlyMainContent?: boolean; waitFor?: number; allowFirecrawl?: boolean } = {},
-): Promise<{ text: string; via: "render" | "jina" } | null> {
+  opts: {
+    onlyMainContent?: boolean;
+    waitFor?: number;
+    allowFirecrawl?: boolean;
+    allowTavilyExtract?: boolean;
+    allowDeepSeekFetch?: boolean;
+    deepseekKey?: string;
+    tavilyKeys?: string[];
+  } = {},
+): Promise<{ text: string; via: "render" | "jina" | "tavily" | "deepseek" } | null> {
   if (opts.allowFirecrawl === true) {
     const md = await scrapeWithRenderService(url, doFetch, signal, opts);
     if (md && !(looksBlocked(md) && md.length < 4000)) {
       return { text: md, via: "render" };
     }
+  }
+  if (opts.allowDeepSeekFetch === true) {
+    const fetched = await scrapeWithDeepSeekFetch(url, doFetch, signal, opts.deepseekKey);
+    if (fetched) return { text: fetched, via: "deepseek" };
+  }
+  if (opts.allowTavilyExtract === true) {
+    const extracted = await scrapeWithTavilyExtract(url, doFetch, signal, opts.tavilyKeys);
+    if (extracted) return { text: extracted, via: "tavily" };
   }
   const jina = await scrapeWithJinaReader(url, doFetch, signal);
   if (jina) return { text: jina, via: "jina" };
@@ -616,19 +706,55 @@ function cachedFailureResponse(cache: PageCache, rawUrl: string): { content: str
   }
 }
 
-export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefinition {
+export interface FetchToolOptions {
+  /** 显式传入的 Tavily key 池；未传时读取环境变量 LINGMING_TAVILY_KEY / KEY_2..9 / KEYS */
+  tavilyKeys?: string[];
+  /** 显式传入的 DeepSeek 官方 tools key；未传时读取 LINGMING_DEEPSEEK_TOOLS_KEY */
+  deepseekKey?: string;
+}
+
+export function createFetchUrlTool(cache: PageCache = new PageCache(), options: FetchToolOptions = {}): ToolDefinition {
+  const configuredTavilyKeys = options.tavilyKeys ?? collectTavilyKeys(process.env);
+  const configuredDeepseekKey = options.deepseekKey ?? process.env.LINGMING_DEEPSEEK_TOOLS_KEY;
   const renderLimitRaw = process.env.LINGMING_BENCH_MAX_FIRECRAWL_RENDERS;
   const maxFirecrawlRenders =
     renderLimitRaw === undefined || renderLimitRaw.trim() === ""
       ? 2
       : Math.max(0, Math.floor(Number(renderLimitRaw)) || 0);
   let firecrawlRenders = 0;
+  const tavilyLimitRaw = process.env.LINGMING_BENCH_MAX_TAVILY_EXTRACTS;
+  const maxTavilyExtracts =
+    tavilyLimitRaw === undefined || tavilyLimitRaw.trim() === ""
+      ? 2
+      : Math.max(0, Math.floor(Number(tavilyLimitRaw)) || 0);
+  let tavilyExtracts = 0;
   /** 显式 render:true 可走 Firecrawl；隐式兜底默认关闭，且整题最多消耗 maxFirecrawlRenders 次。 */
   const takeFirecrawlSlot = (explicit: boolean): boolean => {
     if (!process.env.LINGMING_FIRECRAWL_KEY) return false;
     if (!explicit && !implicitFirecrawlRenderEnabled()) return false;
     if (firecrawlRenders >= maxFirecrawlRenders) return false;
     firecrawlRenders += 1;
+    return true;
+  };
+  /** Tavily Extract 仅在直连/渲染失败时兜底；整题默认最多消耗 2 次额度，可用环境变量调整。 */
+  const takeTavilySlot = (): boolean => {
+    if (process.env.LINGMING_ENABLE_TAVILY_EXTRACT === "0") return false;
+    if (configuredTavilyKeys.length === 0) return false;
+    if (tavilyExtracts >= maxTavilyExtracts) return false;
+    tavilyExtracts += 1;
+    return true;
+  };
+  const deepseekFetchLimitRaw = process.env.LINGMING_BENCH_MAX_DEEPSEEK_FETCHES;
+  const maxDeepseekFetches =
+    deepseekFetchLimitRaw === undefined || deepseekFetchLimitRaw.trim() === ""
+      ? 2
+      : Math.max(0, Math.floor(Number(deepseekFetchLimitRaw)) || 0);
+  let deepseekFetches = 0;
+  const takeDeepseekSlot = (): boolean => {
+    if (!configuredDeepseekKey) return false;
+    if (process.env.LINGMING_ENABLE_DEEPSEEK_FETCH === "0") return false;
+    if (deepseekFetches >= maxDeepseekFetches) return false;
+    deepseekFetches += 1;
     return true;
   };
   const tool: ToolDefinition = {
@@ -788,7 +914,10 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         };
       }
 
-      const respondRendered = (result: { text: string; via: "render" | "jina" }): { content: string; isError: false } => {
+      const respondRendered = (result: {
+        text: string;
+        via: "render" | "jina" | "tavily" | "deepseek";
+      }): { content: string; isError: false } => {
         const built = markdownResponse(rawUrl, rawUrl, result.text, result.via, limit, focus);
         cache.set(rawUrl, built.page);
         return { content: JSON.stringify(built.payload), isError: false };
@@ -800,6 +929,10 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
         const rendered = await scrapeWithFallback(rawUrl, doFetch, ctx.signal, {
           waitFor: 1500,
           allowFirecrawl: takeFirecrawlSlot(true),
+          allowDeepSeekFetch: takeDeepseekSlot(),
+          deepseekKey: configuredDeepseekKey,
+          allowTavilyExtract: takeTavilySlot(),
+          tavilyKeys: configuredTavilyKeys,
         });
         if (rendered) return respondRendered(rendered);
         // 被禁用直接抓取的站点：外部渲染失败后也不能回退直连，避免撞平台 TLS 核验。
@@ -842,6 +975,12 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           : await scrapeWithFallback(rawUrl, doFetch, ctx.signal, {
               waitFor: 1500,
               allowFirecrawl: takeFirecrawlSlot(false),
+              allowDeepSeekFetch:
+                (renderRequested || !ctx.scope.isDeniedHost(new URL(rawUrl).hostname)) && takeDeepseekSlot(),
+              deepseekKey: configuredDeepseekKey,
+              allowTavilyExtract:
+                (renderRequested || !ctx.scope.isDeniedHost(new URL(rawUrl).hostname)) && takeTavilySlot(),
+              tavilyKeys: configuredTavilyKeys,
             });
         if (rendered) return respondRendered(rendered);
         const payload = {
@@ -875,7 +1014,9 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
       }
       const buf = loaded.buf;
       const contentType = resp.headers.get("content-type") ?? "";
-      const statusLooksBlocked = resp.status === 403 || resp.status === 429 || resp.status >= 500;
+      const statusLooksBlocked = resp.status === 202 || resp.status === 403 || resp.status === 429 || resp.status >= 500;
+      // 404/410 是确定性消失，不要浪费 Tavily/Firecrawl/Jina 额度去兜底。
+      const noFallbackStatus = resp.status === 404 || resp.status === 410;
 
       // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源。
       if (!rawRequested && looksLikeHtml(contentType, buf)) {
@@ -898,11 +1039,17 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
           statusLooksBlocked ||
           looksLikeEmptyShell(html, text);
         if (shouldRender) {
-          const rendered = renderTried
+          const rendered = renderTried || noFallbackStatus
             ? null
             : await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, {
                 waitFor: 1500,
                 allowFirecrawl: takeFirecrawlSlot(false),
+                allowDeepSeekFetch:
+                  (renderRequested || !ctx.scope.isDeniedHost(finalUrl.hostname)) && takeDeepseekSlot(),
+                deepseekKey: configuredDeepseekKey,
+                allowTavilyExtract:
+                  (renderRequested || !ctx.scope.isDeniedHost(finalUrl.hostname)) && takeTavilySlot(),
+                tavilyKeys: configuredTavilyKeys,
               });
           if (rendered) {
             const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);
@@ -976,11 +1123,17 @@ export function createFetchUrlTool(cache: PageCache = new PageCache()): ToolDefi
 
       // raw 模式同样要识别登录墙/验证码/异常状态，否则会把整页验证 HTML 当正文回填给模型。
       if (looksLikeHtml(contentType, buf) && (statusLooksBlocked || looksBlocked(htmlToText(body)))) {
-        const rendered = renderTried
+        const rendered = renderTried || noFallbackStatus
           ? null
           : await scrapeWithFallback(finalUrl.toString(), doFetch, ctx.signal, {
               waitFor: 1500,
               allowFirecrawl: takeFirecrawlSlot(false),
+              allowDeepSeekFetch:
+                (renderRequested || !ctx.scope.isDeniedHost(finalUrl.hostname)) && takeDeepseekSlot(),
+              deepseekKey: configuredDeepseekKey,
+              allowTavilyExtract:
+                (renderRequested || !ctx.scope.isDeniedHost(finalUrl.hostname)) && takeTavilySlot(),
+              tavilyKeys: configuredTavilyKeys,
             });
         if (rendered) {
           const built = markdownResponse(rawUrl, finalUrl.toString(), rendered.text, rendered.via, limit, focus);

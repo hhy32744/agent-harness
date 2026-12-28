@@ -23,8 +23,17 @@ import { DEFAULT_TOOL_NAMES, createToolset } from "../tools/toolset";
 import { clearSearchCache, collectTavilyKeys, normalizeProvider } from "../tools/builtin/websearch";
 import { weiboSearchTool } from "../tools/builtin/weibo";
 import type { ToolContext, ToolDefinition } from "../tools/types";
-import type { ToolCall, ToolMessage } from "../types";
+import type { Message, ToolCall, ToolMessage } from "../types";
 import { DeadlineFinalizeLLM, FinalizeLLM } from "./finalize";
+import { compactMessages } from "./compaction";
+import {
+  buildRefineInstruction,
+  detectFormatRequirements,
+  extractEvidence,
+  findUnsupportedNumbers,
+  isPlaceholderAnswer,
+  validateAnswerFormat,
+} from "./postprocess";
 import { endTask, startTask } from "./memory";
 import { buildBenchSystemPrompt } from "./prompt";
 import { Redactor, collectSecretsFromEnv, extractAttachments, type Attachment } from "./redact";
@@ -383,8 +392,14 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     searchApiKeys: collectTavilyKeys(env),
     // Firecrawl key：同样 API 型后端，与 Tavily 并行合并扩大召回面。
     searchFirecrawlKey: pick(env.LINGMING_FIRECRAWL_KEY),
+    // DeepSeek 官方 tools 搜索（可选）：仅在显式配置 LINGMING_DEEPSEEK_TOOLS_KEY 时启用。
+    searchDeepseekKey: pick(env.LINGMING_DEEPSEEK_TOOLS_KEY),
     // 百度 cookie：无 cookie 时百度稳定撞安全验证，带浏览器 cookie 才能返回中文结果。
     searchBaiduCookie: pick(env.LINGMING_BAIDU_COOKIE),
+    // web_fetch 直连/渲染失败时的 Tavily Extract 回退也复用同一组 key。
+    fetchTavilyKeys: collectTavilyKeys(env),
+    // DeepSeek 官方 tools fetch 只在显式配置 key 时参与回退，不假定平台模型 key 可用。
+    fetchDeepseekKey: pick(env.LINGMING_DEEPSEEK_TOOLS_KEY),
     fetchImpl,
     // 同题内重复查询命中缓存：省 API 额度，也避免重复调用把同一结果记为多次工具调用。
     // 每题开始时有 clearSearchCache()，不同题目之间不共享。
@@ -507,7 +522,6 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   trace.user(redactor.text(options.task + (imageLoad.notes.length ? `\n（${imageLoad.notes.join("；")}）` : "")), 1);
 
   let currentTurn = 0;
-  let streamedText = "";
   /** 最后一条 assistant 的正文，用来判断是否需要补一条有内容的收尾 */
   let lastAssistantContent = "";
 
@@ -521,7 +535,6 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       // 事件里只有 preview，完整正文从会话末尾取（append 发生在 emit 之前）
       const last = session.messages[session.messages.length - 1];
       if (last?.role === "assistant") {
-        streamedText = last.content;
         lastAssistantContent = last.content;
         // 空串也要写：只调工具时正文为空是协议允许的，缺了这行轮次会断层
         trace.assistant(last.content, currentTurn);
@@ -534,7 +547,10 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), hardRemainingMs);
   const deadlineLlm = new DeadlineFinalizeLLM(llm, finalizeAtMs);
 
+  const compactEnabled = env.LINGMING_BENCH_COMPACT !== "0";
   let result: LoopResult;
+  let answer = "";
+  let submittedViaRefine = false;
   try {
     result = await runAgentLoop({
       llm: deadlineLlm,
@@ -547,15 +563,40 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       signal: controller.signal,
       // 工具出站请求必须复用走平台代理的 fetch，否则平台判「无法验证 HTTPS 连接」
       fetch: fetchImpl,
+      // 发给模型的上下文做投影压缩：不改 session/轨迹，只压旧工具结果与超长中间推理
+      prepareMessages: compactEnabled ? (messages) => compactMessages(messages) : undefined,
       requireToolCall: true,
       onEvent,
     });
+
+    // 主循环结束后、提交前：选择最佳草稿（不要把占位式答复当答案），
+    // 若格式不符或发现无证据长数字，最多追加一次合并的模型修正；失败/超时保留原草稿。
+    const draft = selectBestDraft(result, session);
+    let prepared = draft;
+    if (draft && !controller.signal.aborted) {
+      const remainingMs = budgetMs - (Date.now() - started);
+      if (remainingMs > 2_500) {
+        const refined = await refineDraft({
+          draft,
+          task: options.task + ocrInjection,
+          session,
+          llm: visionLlm,
+          signal: controller.signal,
+          timeoutMs: Math.max(800, Math.min(20_000, remainingMs - 800)),
+        });
+        if (refined.used) {
+          prepared = refined.text;
+          submittedViaRefine = true;
+          log(`[bench] 提交前修正：${refined.reason}`);
+        }
+      }
+    }
+    answer = clampBytes(redactor.text(finalAnswer(result, prepared)), 1024 * 1024);
   } finally {
     clearTimeout(timer);
   }
 
   const elapsedMs = Date.now() - started;
-  const answer = clampBytes(redactor.text(finalAnswer(result, streamedText)), 1024 * 1024);
 
   // 任务记忆：写回本题结果（工具、错误、耗时），供下一轮相似题注入经验。
   endTask(taskId, {
@@ -568,8 +609,18 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
 
   // 轨迹必须以一句答复收尾：轮次用尽 / 超时的题如果停在 tool 记录上，
   // 平台会认为轨迹不完整（invalid trace）。这里补一条 assistant，内容就是提交的 answer。
-  // 两种情形需要补一条有内容的收尾：停在 tool 上（超时/报错），或最后一句是空答复
-  if (trace.lastRole !== "assistant" || lastAssistantContent.trim() === "") {
+  // 三种情形需要补最后一条 assistant：停在 tool 上（超时/报错）、最后一句是空/占位答复，
+// 或提交前修正替换了答案；普通答案清洗（如去掉尾部来源块）不重复追加，避免轨迹出现重复答复。
+  const lastAssistantClean = compactBenchAnswer(
+    lastAssistantContent.replace(/<\/?hb_result>/gi, "").trim(),
+  );
+  if (
+    trace.lastRole !== "assistant" ||
+    lastAssistantContent.trim() === "" ||
+    !lastAssistantClean ||
+    isPlaceholderAnswer(lastAssistantClean) ||
+    submittedViaRefine
+  ) {
     trace.assistant(answer, Math.max(currentTurn, result.turns, 1) + 1);
   }
   trace.close();
@@ -770,13 +821,32 @@ export function compactBenchAnswer(raw: string): string {
     }
   }
 
-  // 2) 仅在“无换行的纯说明文”上做超长压缩；表格、列表、多行字段一律原样保留。
-  //    不确定性/未核实说明是判分允许的诚实表述，压缩时也保留。
   const structured =
     /\r?\n/.test(text) ||
     /^\s*(?:[-*+•]|\d+[.、)])\s/.test(text) ||
     /^\s*\|/.test(text) ||
     /\|.*\|/.test(text);
+
+  // 1.5) 无换行的纯说明文：剥掉首句之后的自我否定/无法核实句（保留含数字的句子，避免误删并列结论）。
+  //      表格/列表/多行字段保留不确定性字段原样不动。
+  if (!structured) {
+    const parts = text
+      .split(/(?<=[。！？；!?;])(?![》」”’）)\]])/)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    if (parts.length > 1) {
+      const kept = [parts[0]!];
+      for (const part of parts.slice(1)) {
+        if (HEDGE_SENTENCE_RE.test(part) && !/\d/.test(part)) continue;
+        kept.push(part);
+      }
+      const rebuilt = kept.join("").trim();
+      if (rebuilt.length >= 2 && rebuilt.length < text.length) text = rebuilt;
+    }
+  }
+
+  // 2) 仅在“无换行的纯说明文”上做超长压缩；表格、列表、多行字段一律原样保留。
+  //    不确定性/未核实说明是判分允许的诚实表述；含数字的保留句仍然参与压缩。
   if (!structured && text.length > 280) {
     const sentences = text
       .split(/(?<=[。！？；!?;])(?![》」”’）)\]])/)
@@ -787,7 +857,7 @@ export function compactBenchAnswer(raw: string): string {
       let total = sentences[0]!.length;
       let extraNumeric = 0;
       for (const s of sentences.slice(1)) {
-        if (HEDGE_SENTENCE_RE.test(s)) {
+        if (HEDGE_SENTENCE_RE.test(s) && /\d/.test(s)) {
           kept.push(s);
           total += s.length;
           continue;
@@ -805,9 +875,99 @@ export function compactBenchAnswer(raw: string): string {
   return text || original;
 }
 
-function finalAnswer(result: LoopResult, streamed: string): string {
+/** 从主循环结果/会话里挑选最佳答案草稿：跳过占位答复与仍带工具调用的中间说明。 */
+function selectBestDraft(result: LoopResult, session: Session): string {
+  const rawCandidates: string[] = [];
+  if (result.text) rawCandidates.push(result.text);
+  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+    const message = session.messages[i];
+    if (message?.role === "assistant" && message.toolCalls.length === 0 && message.content.trim()) {
+      rawCandidates.push(message.content);
+    }
+  }
+  for (const raw of rawCandidates) {
+    const cleaned = compactBenchAnswer(raw.replace(/<\/?hb_result>/gi, "").trim());
+    if (cleaned && !isPlaceholderAnswer(cleaned)) return cleaned;
+  }
+  return "";
+}
+
+/** 提交前最多一次合并修正：只处理格式不合规与无证据长数字；任何失败都保留草稿。 */
+async function refineDraft(input: {
+  draft: string;
+  task: string;
+  session: Session;
+  llm: LLMClient;
+  signal: AbortSignal;
+  timeoutMs: number;
+}): Promise<{ text: string; used: boolean; reason: string }> {
+  const format = detectFormatRequirements(input.task);
+  const formatIssues = validateAnswerFormat(input.draft, format);
+  const hasToolEvidence = input.session.messages.some(
+    (m) => m.role === "tool" && !m.isError && m.content.length > 20,
+  );
+  const evidence = hasToolEvidence ? extractEvidence(input.session.messages) : "";
+  const unsupportedNumbers = hasToolEvidence ? findUnsupportedNumbers(input.draft, evidence) : [];
+  if (formatIssues.length === 0 && unsupportedNumbers.length === 0) {
+    return { text: input.draft, used: false, reason: "" };
+  }
+
+  const instruction = buildRefineInstruction({
+    draft: input.draft,
+    formatIssues,
+    unsupportedNumbers,
+    format,
+  });
+  const messages: Message[] = [
+    ...compactMessages(input.session.messages),
+    {
+      role: "system",
+      content:
+        "你在做提交前的最终答案修正。只输出修正后的答案正文，不要调用工具，不要解释修改过程；" +
+        "不得编造证据里没有的数字或事实。",
+    },
+    { role: "user", content: instruction },
+  ];
+
+  const refineController = new AbortController();
+  const onAbort = (): void => refineController.abort(input.signal.reason);
+  if (input.signal.aborted) refineController.abort(input.signal.reason);
+  else input.signal.addEventListener("abort", onAbort, { once: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reply = await Promise.race([
+      input.llm.chat({ messages, tools: [], signal: refineController.signal }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          refineController.abort(new Error("refine timeout"));
+          reject(new Error("refine timeout"));
+        }, input.timeoutMs);
+      }),
+    ]);
+    const cleaned = compactBenchAnswer((reply.content || "").replace(/<\/?hb_result>/gi, "").trim());
+    if (!cleaned || isPlaceholderAnswer(cleaned)) {
+      return { text: input.draft, used: false, reason: "修正结果为空/占位，保留原草稿" };
+    }
+    const reasons: string[] = [];
+    if (formatIssues.length > 0) reasons.push(`格式(${formatIssues.length})`);
+    if (unsupportedNumbers.length > 0) reasons.push(`数字(${unsupportedNumbers.join(",")})`);
+    return { text: cleaned, used: true, reason: reasons.join("+") };
+  } catch (err) {
+    return {
+      text: input.draft,
+      used: false,
+      reason: `修正失败保留草稿：${err instanceof Error ? err.message.slice(0, 80) : String(err)}`,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+    input.signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function finalAnswer(result: LoopResult, preparedText: string): string {
   // 模型偶尔会照抄提示词里的标签，剥掉它，否则 stdout 会出现第二对标记
-  const text = compactBenchAnswer((result.text || streamed || "").replace(/<\/?hb_result>/gi, "").trim());
+  const raw = (preparedText || "").replace(/<\/?hb_result>/gi, "").trim();
+  const text = raw ? compactBenchAnswer(raw) : "";
   if (text) return clampBytes(text, 1024 * 1024);
   if (result.status === "aborted") return "任务超时，未能在预算内给出最终答复。";
   if (result.status === "error") return `任务执行失败：${result.error ?? "未知错误"}`;

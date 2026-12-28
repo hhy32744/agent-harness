@@ -70,6 +70,7 @@ export {
   parseBingRss,
   parseDuckDuckGoHtml,
   parseTavilyJson,
+  parseDeepSeekJson,
   hitCoverage,
   coverageOf,
   blockCoverage,

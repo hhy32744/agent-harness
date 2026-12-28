@@ -262,3 +262,10 @@ cat answer.txt && head -3 trace.jsonl
 | `LINGMING_BENCH_MAX_TOOL_CALLS` | 20 | 单题工具调用上限 |
 | `LINGMING_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
 | `LINGMING_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |
+| `LINGMING_BENCH_COMPACT` | 开启 | 设为 `0` 关闭发给模型前的上下文压缩视图（只压缩旧工具结果与超长 assistant 文本，不改轨迹） |
+| `LINGMING_DEEPSEEK_TOOLS_KEY` | 未设置 | 可选：配置后启用 DeepSeek 官方 `/v1/tools/search` 与 `/v1/tools/fetch`；不配置则完全不参与，不占用平台模型 key |
+| `LINGMING_ENABLE_API_SEARCH` | 关闭 | 设为 `1` 才把已配置凭据的 API 搜索后端（Tavily / DeepSeek tools / 允许时的 Firecrawl）加入自动链 |
+| `LINGMING_BENCH_MAX_TAVILY_EXTRACTS` | 2 | 单题 `web_fetch` 最多消耗几次 Tavily Extract 回退额度；`LINGMING_ENABLE_TAVILY_EXTRACT=0` 可关闭 |
+| `LINGMING_BENCH_MAX_DEEPSEEK_FETCHES` | 2 | 单题 `web_fetch` 最多消耗几次 DeepSeek tools fetch 回退；`LINGMING_ENABLE_DEEPSEEK_FETCH=0` 可关闭 |
+
+提交前会做一次通用校验：拒绝把占位式答复当答案，若题目显式要求 Markdown 表格 / JSON / 列表而草稿不合规，或答案里的长数字没有工具证据支持，会合并为最多一次模型修正；修正失败/超时保留原草稿。

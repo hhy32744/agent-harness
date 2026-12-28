@@ -599,6 +599,97 @@ test("web_fetch 默认关闭隐式 Firecrawl 渲染，验证页只走 Jina 兜�
   }
 });
 
+test("web_fetch 直连被拦截时回退 Tavily Extract，并在额度/凭据错误时轮换下一个 key", async () => {
+  const blockedHtml = "<html><body>安全验证，请完成人机校验</body></html>";
+  const seenAuth: string[] = [];
+  const seenUrls: string[] = [];
+  const stub = (async (url: string | URL, init?: RequestInit) => {
+    const u = String(url);
+    seenUrls.push(u);
+    if (u === "https://api.tavily.com/extract") {
+      const auth = new Headers(init?.headers).get("authorization") ?? "";
+      seenAuth.push(auth);
+      assert.match(String(init?.body ?? ""), /"extract_depth":"advanced"/);
+      if (auth === "Bearer tvly-first") {
+        return new Response(JSON.stringify({ error: "quota" }), { status: 432 });
+      }
+      return new Response(JSON.stringify({ results: [{ raw_content: "# Tavily 提取正文\n关键数字 98765" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(blockedHtml, {
+      status: 403,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }) as unknown as typeof fetch;
+  const scope = new Scope({ allowedTools: ["web_fetch"] });
+  const out = await createFetchUrlTool(new PageCache(), { tavilyKeys: ["tvly-first", "tvly-second"] }).run(
+    { url: "https://blocked.example/tavily" },
+    { scope, sessionId: "s", logger: () => {}, fetch: stub },
+  );
+  const parsed = JSON.parse(out.content) as { via?: string; text?: string };
+  assert.equal(parsed.via, "tavily");
+  assert.match(parsed.text ?? "", /关键数字 98765/);
+  assert.deepEqual(seenAuth, ["Bearer tvly-first", "Bearer tvly-second"]);
+  assert.equal(seenUrls.some((u) => u.includes("r.jina.ai")), false, "Tavily 成功后不应再消耗 Jina");
+});
+
+test("web_fetch 遇到 404/410 不调用 Tavily Extract 兜底", async () => {
+  const seen: string[] = [];
+  const stub = (async (url: string | URL) => {
+    const u = String(url);
+    seen.push(u);
+    return new Response("<html><body>安全验证，请完成人机校验</body></html>", {
+      status: 404,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }) as unknown as typeof fetch;
+  const scope = new Scope({ allowedTools: ["web_fetch"] });
+  const out = await createFetchUrlTool(new PageCache(), { tavilyKeys: ["tvly-test"] }).run(
+    { url: "https://gone.example/x" },
+    { scope, sessionId: "s", logger: () => {}, fetch: stub },
+  );
+  assert.equal(out.isError, true);
+  assert.deepEqual(seen, ["https://gone.example/x"]);
+});
+
+test("web_fetch 显式配置 DeepSeek tools key 时优先走 DeepSeek fetch 兜底", async () => {
+  const seen: string[] = [];
+  let seenAuth = "";
+  let seenBody = "";
+  const stub = (async (url: string | URL, init?: RequestInit) => {
+    const u = String(url);
+    seen.push(u);
+    if (u === "https://api.deepseek.com/v1/tools/fetch") {
+      seenAuth = new Headers(init?.headers).get("authorization") ?? "";
+      seenBody = String(init?.body ?? "");
+      return new Response(JSON.stringify({ title: "t", url: "https://blocked.example/ds", content: "# DeepSeek 正文\n关键数字 24680" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response("<html><body>安全验证，请完成人机校验</body></html>", {
+      status: 403,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  }) as unknown as typeof fetch;
+  const scope = new Scope({ allowedTools: ["web_fetch"] });
+  const out = await createFetchUrlTool(new PageCache(), {
+    deepseekKey: "ds-test",
+    tavilyKeys: ["tvly-test"],
+  }).run(
+    { url: "https://blocked.example/ds" },
+    { scope, sessionId: "s", logger: () => {}, fetch: stub },
+  );
+  const parsed = JSON.parse(out.content) as { via?: string; text?: string };
+  assert.equal(parsed.via, "deepseek");
+  assert.match(parsed.text ?? "", /关键数字 24680/);
+  assert.equal(seenAuth, "Bearer ds-test");
+  assert.match(seenBody, /"url":"https:\/\/blocked\.example\/ds"/);
+  assert.equal(seen.some((u) => u.includes("api.tavily.com")), false, "DeepSeek 成功后不应再消耗 Tavily 额度");
+});
+
 test("HTML 解码兼容 GBK，并能抽取 Markdown 表格与分页链接", () => {
   // GBK 编码的“你好，世界”
   const gbk = Buffer.from([0xc4, 0xe3, 0xba, 0xc3, 0xa3, 0xac, 0xca, 0xc0, 0xbd, 0xe7]);
