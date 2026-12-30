@@ -75,11 +75,17 @@ export class ToolRegistry {
     }
 
     try {
+      // 工具可单独声明更长的超时（如 read_image 的带图 LLM 请求），否则用默认值；
+      // 但无论如何不能超过任务工具截止时间 deadlineAt，否则慢工具会把收尾窗口吃光。
+      const baseTimeout = tool.timeoutMs ?? ctx.scope.policy.toolTimeoutMs;
+      const timeoutMs =
+        ctx.deadlineAt !== undefined
+          ? Math.max(1, Math.min(baseTimeout, ctx.deadlineAt - Date.now()))
+          : baseTimeout;
       const result = await withTimeout(
         // run 允许同步返回，这里统一收成 Promise
         async (signal) => tool.run(call.args, { ...ctx, signal }),
-        // 工具可单独声明更长的超时（如 read_image 的带图 LLM 请求），否则用默认值
-        tool.timeoutMs ?? ctx.scope.policy.toolTimeoutMs,
+        timeoutMs,
         ctx.signal,
       );
       const content = clamp(result.content ?? "", ctx.scope.policy.maxOutputChars);

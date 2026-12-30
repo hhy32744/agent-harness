@@ -1298,9 +1298,9 @@ export function resolveSearchChain(input: {
   // DeepSeek 官方 tools 接口只在明确配置了 LINGMING_DEEPSEEK_TOOLS_KEY 时加入，
   // 不拿平台下发的模型 key 冒险调用（该 key 未必支持 tools endpoint）。
   if (input.deepseekKey) apiBackends.push("deepseek");
-  // Firecrawl 按 credit 计费且当前额度紧张：只有显式打开 LINGMING_ENABLE_FIRECRAWL_SEARCH=1
-  // 才加入自动 API 链（或显式 provider=firecrawl），避免启用 Tavily 时顺带消耗 Firecrawl 额度。
-  if (input.firecrawlKey && ALLOW_FIRECRAWL_PROVIDER()) apiBackends.push("firecrawl");
+  // Firecrawl 按 credit 计费且额度紧张：不再进入 auto 链（即使 LINGMING_ENABLE_FIRECRAWL_SEARCH=1），
+  // 只保留显式 provider=firecrawl 入口；自动链的 API 补救只走 Tavily/DeepSeek（见执行段）。
+  // 说明：返回值仍把 API 后端放在前面，执行段会根据 AUTO_API_PRIMARY / 免费引擎覆盖度决定是否真的调用。
   return [...apiBackends, ...chain];
 }
 
@@ -1339,6 +1339,11 @@ export interface AttemptInput {
   signal?: AbortSignal;
   /** 结果页码，1 起；目前只有 360 支持 */
   page?: number;
+  /**
+   * 省额度模式：自动链在免费 HTML 引擎低覆盖时才对 API 后端做补救调用，
+   * 默认用 basic + 不带 answer 的低成本参数；显式指定 provider 不受影响。
+   */
+  saver?: boolean;
 }
 
 // ============ 百度 BAIDUID 预热 ============
@@ -1473,13 +1478,24 @@ export async function attemptProvider(input: AttemptInput): Promise<SearchAttemp
             method: "POST",
             headers: plan.headers,
             // 认证已走 Authorization: Bearer 头，body 里不再传 api_key（旧版用法）。
-            // search_depth 默认 advanced（正文更完整，精确数字/日期题更稳），额度紧张时可用
-            // LINGMING_TAVILY_DEPTH=basic 降本；include_answer 默认开，LINGMING_TAVILY_ANSWER=0 可关。
+            // 默认 search_depth=advanced、include_answer 开；但自动链的“低覆盖补救”
+            // 传入 saver=true 时默认用 basic 且不带 answer，省下额度；
+            // 环境变量 LINGMING_TAVILY_DEPTH / LINGMING_TAVILY_ANSWER 若显式设置仍优先。
             body: JSON.stringify({
               query: input.query,
               max_results: input.limit,
-              search_depth: process.env.LINGMING_TAVILY_DEPTH === "basic" ? "basic" : "advanced",
-              include_answer: process.env.LINGMING_TAVILY_ANSWER !== "0",
+              search_depth:
+                process.env.LINGMING_TAVILY_DEPTH === "basic" || process.env.LINGMING_TAVILY_DEPTH === "advanced"
+                  ? process.env.LINGMING_TAVILY_DEPTH
+                  : input.saver
+                    ? "basic"
+                    : "advanced",
+              include_answer:
+                process.env.LINGMING_TAVILY_ANSWER === "1"
+                  ? true
+                  : process.env.LINGMING_TAVILY_ANSWER === "0"
+                    ? false
+                    : !input.saver,
             }),
             signal: controller.signal,
             redirect: "follow",
@@ -1871,7 +1887,14 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
   let tavilyKeyCursor = 0;
 
   const runTavilyPool = async (
-    args: { query: string; limit: number; timeoutMs: number; signal?: AbortSignal; logger?: (event: string, detail?: unknown) => void },
+    args: {
+      query: string;
+      limit: number;
+      timeoutMs: number;
+      signal?: AbortSignal;
+      logger?: (event: string, detail?: unknown) => void;
+      saver?: boolean;
+    },
   ): Promise<SearchAttempt> => {
     if (tavilyKeys.length === 0) {
       return { provider: "tavily", hits: [], coverage: 0, ms: 0, reason: "缺少 Tavily API key" };
@@ -1903,6 +1926,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
         baiduCookie,
         parse: options.parse,
         signal: args.signal,
+        saver: args.saver,
       });
       last = attempt;
       if (attempt.hits.length > 0) return attempt;
@@ -2159,9 +2183,20 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
 
       const timeoutMs = options.timeoutMs ?? 6000;
       /** 统一入口：Tavily 走多 key 轮换，其余后端单次调用。 */
-      const attemptOne = async (name: SearchProvider, q: string, extra: { page?: number } = {}): Promise<SearchAttempt> => {
+      const attemptOne = async (
+        name: SearchProvider,
+        q: string,
+        extra: { page?: number; saver?: boolean } = {},
+      ): Promise<SearchAttempt> => {
         if (name === "tavily") {
-          return runTavilyPool({ query: q, limit, timeoutMs, signal: ctx.signal, logger: ctx.logger });
+          return runTavilyPool({
+            query: q,
+            limit,
+            timeoutMs,
+            signal: ctx.signal,
+            logger: ctx.logger,
+            saver: extra.saver,
+          });
         }
         return attemptProvider({
           name,
@@ -2178,6 +2213,7 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
           parse: options.parse,
           signal: ctx.signal,
           ...(extra.page !== undefined ? { page: extra.page } : {}),
+          ...(extra.saver !== undefined ? { saver: extra.saver } : {}),
         });
       };
 
@@ -2192,39 +2228,55 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
        * 能扛召回的只剩 360 一家，而它单页只有 6~8 条 —— 一个 query 的全部候选就这么点，
        * 后面再精细的排序也无米下锅。翻一页能翻倍候选池，且和主搜索并行、不增加等待。
        */
-      const pagesToFetch = chain.includes("so") ? deepPages : [];
 
       /**
-       * Tavily 优先策略。
+       * 搜索成本策略。
        *
-       * 关键：评测环境的 runner 用 MITM 代理核验每次出站请求的证书，对 ECDSA-SHA256
-       * 这类证书会判「无法验证 HTTPS 连接」整题作废；而 HTML 引擎（so/bing/baidu/quark）
-       * 返回的结果里带着一堆目标站链接，后续抓正文时容易撞上这个 bug。Tavily 是 API
-       * 型后端，走 Amazon RSA 证书、返回干净 JSON，不触发核验问题。
+       * 旧行为：环境变量打开 LINGMING_ENABLE_API_SEARCH 后，auto 第一次就并行打所有 API 后端
+       * （Tavily + Firecrawl），命中就不再用免费 HTML 引擎 —— 20 题正式跑分里几乎每次检索都
+       * 双打 Tavily/Firecrawl advanced，133 个查询单位把有限额度吃光。
        *
-       * 所以一旦配了 API 后端 key（Tavily / Firecrawl）就让它们**优先**：并行打所有
-       * 配了 key 的 API 后端（Tavily + Firecrawl 并行合并，扩大召回面），只要其中任一
-       * 成功就返回，不再并行打 HTML 引擎（省 token、也彻底绕开证书 bug）；只有 API 后端
-       * 全部失败（额度/限流/熔断）时才回退并行打 HTML 引擎兜底。
+       * 现行为（默认 auto）：
+       *   1) 先用免费 HTML 引擎（so/bing/baidu/quark 等）并行搜索；
+       *   2) 仅当 HTML 无结果/覆盖度不足 minCoverage 时，按 Tavily → DeepSeek 顺序串行做一次
+       *      省额度补救（Tavily 用 search_depth=basic、include_answer=false），有命中即停；
+       *   3) Firecrawl 不再进入 auto 链，只有显式指定 provider=firecrawl 才会调用；
+       *   4) 显式 provider=tavily/deepseek/firecrawl 或 LINGMING_API_SEARCH_MODE=primary 才走旧 API-first。
+       *
+       * 这样额度只花在免费引擎确实查不到/匹配度低的查询上，且每次最多一次 API 调用。
        */
       const apiBackends = chain.filter((p) => p === "tavily" || p === "firecrawl" || p === "deepseek");
+      const apiPrimary = requested !== "auto" || process.env.LINGMING_API_SEARCH_MODE === "primary";
+      // 评测平台代理曾对 m.so.com 的证书链核验失败并把整题判 output_error：默认自动补救链不含 360，
+      // 需要 360 召回时可显式设 LINGMING_ENABLE_SO_API_FALLBACK=1（常规未开 API 搜索时链不变）。
+      const htmlChain = chain.filter(
+        (p) =>
+          p !== "tavily" &&
+          p !== "firecrawl" &&
+          p !== "deepseek" &&
+          !(
+            p === "so" &&
+            apiBackends.length > 0 &&
+            !apiPrimary &&
+            process.env.LINGMING_ENABLE_SO_API_FALLBACK !== "1"
+          ),
+      );
+      const automaticFallback = requested === "auto" && htmlChain.length > 0 && !apiPrimary;
+      const pagesToFetch = htmlChain.includes("so") ? deepPages : [];
       let outcomes: SearchAttempt[];
-      if (apiBackends.length > 0) {
-        // 并行打所有 API 后端（Tavily + Firecrawl），互不阻塞，结果统一进 outcomes 合并
+      if (apiBackends.length > 0 && !automaticFallback) {
+        // 旧 API 优先路径（显式 provider 或人工切到 primary 模式）：并行打所有 API 后端合并
         const apiAttempts = await Promise.all(apiBackends.map((name) => attemptOne(name, query)));
         const succeeded = apiAttempts.filter((a) => a.hits.length > 0);
         if (succeeded.length > 0) {
-          // 至少一个 API 后端成功：用 API 结果（已并行合并），不碰 HTML 引擎
           outcomes = succeeded;
           ctx.logger("search.api.first", {
             query,
             backends: succeeded.map((s) => s.provider),
             hits: succeeded.reduce((n, s) => n + s.hits.length, 0),
           });
-
         } else {
-          // API 后端全失败：对凭据级错误分别熔断（Tavily 401/402/403/429/432，
-          // Firecrawl 401/402/403/429），本次运行内不再尝试对应后端
+          // API 后端全失败：对凭据级错误分别熔断，并回退并行打 HTML 引擎兜底
           for (const a of apiAttempts) {
             if (a.reason && TAVILY_FATAL.test(a.reason) && a.provider === "tavily" && !tavilyBlocked) {
               tavilyBlocked = a.reason;
@@ -2239,17 +2291,50 @@ export function createWebSearchTool(options: WebSearchOptions = {}): ToolDefinit
               ctx.logger("search.deepseek.disabled", { reason: a.reason });
             }
           }
-          // 回退并行打 HTML 引擎
-          const htmlChain = chain.filter((p) => p !== "tavily" && p !== "firecrawl" && p !== "deepseek");
-          outcomes = await Promise.all(
-            htmlChain.map((name) => attemptOne(name, query)),
-          );
+          outcomes = await Promise.all(htmlChain.map((name) => attemptOne(name, query)));
           ctx.logger("search.api.fallback", {
             query,
             reasons: apiAttempts.map((a) => `${a.provider}=${a.reason ?? "无结果"}`),
             html: htmlChain,
           });
         }
+      } else if (apiBackends.length > 0) {
+        // 默认 auto：先免费 HTML，覆盖不足才串行补救一次 API（省 Tavily/Firecrawl 额度）
+        const htmlOutcomes = await Promise.all(htmlChain.map((name) => attemptOne(name, query)));
+        const htmlBestCoverage = htmlOutcomes.reduce((best, item) => {
+          if (item.hits.length === 0) return best;
+          return Math.max(best, hitCoverage(query, item.hits));
+        }, 0);
+        const apiAttempts: SearchAttempt[] = [];
+        if (htmlBestCoverage < minCoverage && !ctx.signal?.aborted) {
+          // 自动补救只走 Tavily / DeepSeek，不自动消耗 Firecrawl credit
+          const priority = (["tavily", "deepseek"] as SearchProvider[]).filter(
+            (name) => (apiBackends as SearchProvider[]).includes(name) && alive(name),
+          );
+          for (const name of priority) {
+            if (ctx.signal?.aborted) break;
+            const attempt = await attemptOne(name, query, { saver: true });
+            apiAttempts.push(attempt);
+            if (attempt.hits.length > 0) break;
+            if (name === "tavily" && attempt.reason && TAVILY_FATAL.test(attempt.reason) && !tavilyBlocked) {
+              tavilyBlocked = attempt.reason;
+              ctx.logger("search.tavily.disabled", { reason: attempt.reason });
+            }
+            if (name === "deepseek" && attempt.reason && DEEPSEEK_FATAL.test(attempt.reason) && !deepseekBlocked) {
+              deepseekBlocked = attempt.reason;
+              ctx.logger("search.deepseek.disabled", { reason: attempt.reason });
+            }
+          }
+          if (apiAttempts.length > 0) {
+            ctx.logger("search.api.fallback", {
+              query,
+              htmlCoverage: Number(htmlBestCoverage.toFixed(2)),
+              html: htmlChain,
+              api: apiAttempts.map((a) => `${a.provider}=${a.hits.length > 0 ? `ok(${a.hits.length})` : a.reason ?? "无结果"}`),
+            });
+          }
+        }
+        outcomes = [...htmlOutcomes, ...apiAttempts];
       } else {
         outcomes = await Promise.all(chain.map((name) => attemptOne(name, query)));
       }

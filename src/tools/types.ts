@@ -34,6 +34,12 @@ export interface ToolContext {
   scope: import("../scope").Scope;
   sessionId: string;
   signal?: AbortSignal;
+  /**
+   * 可选：本轮任务的“工具截止时间”（绝对毫秒时间戳）。
+   * 工具执行超时会被压到 deadlineAt 之前，避免一个慢抓取/慢搜索吃光收尾预算，
+   * 把最终答案生成挤到 Runner 的硬超时之后。
+   */
+  deadlineAt?: number;
   logger: (event: string, detail?: unknown) => void;
   /**
    * 出站请求用的 fetch。评测环境里它被包成走平台代理的版本，

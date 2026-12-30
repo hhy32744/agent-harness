@@ -701,6 +701,121 @@ test("DeepSeek 官方搜索默认不进自动链，仅在显式配置 key 且开
   }
 });
 
+test("web_search：开启 API 搜索时仍 HTML 优先，低覆盖才串行调用一次 Tavily 省钱", async () => {
+  const keys = [
+    "LINGMING_ENABLE_API_SEARCH",
+    "LINGMING_API_SEARCH_MODE",
+    "LINGMING_TAVILY_DEPTH",
+    "LINGMING_TAVILY_ANSWER",
+    "LINGMING_ENABLE_FIRECRAWL_SEARCH",
+  ];
+  const saved = new Map(keys.map((key) => [key, process.env[key]]));
+  process.env.LINGMING_ENABLE_API_SEARCH = "1";
+  process.env.LINGMING_ENABLE_FIRECRAWL_SEARCH = "1";
+  delete process.env.LINGMING_API_SEARCH_MODE;
+  delete process.env.LINGMING_TAVILY_DEPTH;
+  delete process.env.LINGMING_TAVILY_ANSWER;
+  try {
+    clearSearchCache();
+    const chain = resolveSearchChain({
+      provider: "auto",
+      query: "python asyncio tutorial",
+      apiKey: "tv-key",
+      firecrawlKey: "fc-key",
+    });
+    assert.ok(chain.includes("tavily"));
+    assert.equal(chain.includes("firecrawl"), false, "Firecrawl 不再进入 auto 链");
+
+    const ctx = { scope: new Scope(), sessionId: "s", logger: () => {} };
+    const bingHtml =
+      `<ol><li class="b_algo"><h2><a href="https://example.test/py">python asyncio tutorial guide</a></h2>` +
+      `<p class="b_lineclamp2">python asyncio tutorial with examples</p></li></ol>`;
+    const callsHigh: string[] = [];
+    const highFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      callsHigh.push(url);
+      if (url.includes("bing.com")) return new Response(bingHtml, { headers: { "content-type": "text/html" } });
+      return new Response("<html></html>", { headers: { "content-type": "text/html" } });
+    }) as typeof fetch;
+    const highTool = createWebSearchTool({
+      provider: "auto",
+      apiKey: "tv-key",
+      firecrawlKey: "fc-key",
+      fetchImpl: highFetch,
+    });
+    const high = await highTool.run({ query: "python asyncio tutorial" }, ctx);
+    assert.ok((JSON.parse(high.content) as { count: number }).count > 0);
+    assert.ok(callsHigh.some((url) => url.includes("bing.com")));
+    assert.equal(callsHigh.some((url) => url.includes("api.tavily.com")), false, "HTML 覆盖充足不消耗 Tavily");
+    assert.equal(callsHigh.some((url) => url.includes("api.firecrawl.dev")), false);
+
+    clearSearchCache();
+    const bodies: string[] = [];
+    let firecrawlCalls = 0;
+    const lowFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("api.tavily.com")) {
+        bodies.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: "Python asyncio tutorial result",
+                url: "https://tav.example/1",
+                content: "python asyncio tutorial result for beginners",
+              },
+            ],
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("api.firecrawl.dev")) {
+        firecrawlCalls += 1;
+        return new Response("{}", { headers: { "content-type": "application/json" } });
+      }
+      return new Response("<html></html>", { headers: { "content-type": "text/html" } });
+    }) as typeof fetch;
+    const lowTool = createWebSearchTool({
+      provider: "auto",
+      apiKey: "tv-key",
+      firecrawlKey: "fc-key",
+      fetchImpl: lowFetch,
+    });
+    const low = await lowTool.run({ query: "python asyncio tutorial" }, ctx);
+    assert.ok((JSON.parse(low.content) as { count: number }).count > 0);
+    assert.equal(bodies.length, 1, "低覆盖时每个查询最多补救一次 API");
+    const lowBody = JSON.parse(bodies[0]!) as { search_depth: string; include_answer: boolean };
+    assert.equal(lowBody.search_depth, "basic");
+    assert.equal(lowBody.include_answer, false);
+    assert.equal(firecrawlCalls, 0);
+
+    clearSearchCache();
+    const explicitBodies: string[] = [];
+    const explicitTool = createWebSearchTool({
+      provider: "tavily",
+      apiKey: "tv-key",
+      fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+        explicitBodies.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({ results: [{ title: "R", url: "https://r.test", content: "c" }] }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    await explicitTool.run({ query: "abc" }, ctx);
+    const explicitBody = JSON.parse(explicitBodies[0]!) as { search_depth: string; include_answer: boolean };
+    assert.equal(explicitBody.search_depth, "advanced");
+    assert.equal(explicitBody.include_answer, true);
+  } finally {
+    clearSearchCache();
+    for (const key of keys) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("Tavily 多 key 池：非凭据级失败（503）也换下一个 key 重试", async () => {
   clearSearchCache();
   const usedKeys: string[] = [];

@@ -28,10 +28,12 @@ import { DeadlineFinalizeLLM, FinalizeLLM } from "./finalize";
 import { compactMessages } from "./compaction";
 import {
   buildRefineInstruction,
+  countTablePlaceholderCells,
   detectFormatRequirements,
   extractEvidence,
   findUnsupportedNumbers,
   isPlaceholderAnswer,
+  parseMarkdownTable,
   validateAnswerFormat,
 } from "./postprocess";
 import { endTask, startTask } from "./memory";
@@ -61,6 +63,49 @@ const DEFAULTS = {
   // （SCUT 题就因此在第 7 轮被截断，胡话被当答案）。给到 8192 留足输出/工具调用空间。
   maxTokens: 8192,
 } as const;
+
+export interface BenchBudgetPlan {
+  budgetMs: number;
+  tableTask: boolean;
+  finalizeReserveMs: number;
+  finalizeAtMs: number;
+  maxSearches: number;
+}
+
+/**
+ * 评测单题的时间/搜索额度规划（纯函数，便于单测）。
+ *
+ * 正式跑分（165s 预算）旧逻辑用 min(120s, 70%) 预留收尾，等于只有约 49.5s 检索，
+ * 多跳/多行表格题还没收集全数据就被迫收尾；而 20 题里 8 题撞到 6 次搜索上限，
+ * 模型只能猜或写“未核实”。现在：
+ *   - 普通题：预留 54s 收尾（≤42% 预算），165s 下检索约 111s；
+ *   - 表格题：预留 70s 收尾（≤50% 预算），给完整 Markdown 表格留足生成时间；
+ *   - 搜索默认上限：普通题 18、表格题 24 个查询单位（env 可覆盖，0 不限）。
+ */
+export function planBenchBudget(
+  started: number,
+  budgetMs: number,
+  task: string,
+  env: NodeJS.ProcessEnv = process.env,
+): BenchBudgetPlan {
+  const tableTask = detectFormatRequirements(task).table;
+  const rawReserve = env.LINGMING_BENCH_FINALIZE_RESERVE_MS;
+  const parsedReserve = rawReserve ? Number(rawReserve) : Number.NaN;
+  const envReserve = Number.isFinite(parsedReserve) && parsedReserve > 0 ? Math.floor(parsedReserve) : undefined;
+  const desiredReserve = envReserve ?? (tableTask ? 70_000 : 54_000);
+  const reserveCap = Math.floor(budgetMs * (tableTask ? 0.50 : 0.42));
+  const finalizeReserveMs = Math.max(200, Math.min(desiredReserve, reserveCap));
+  const finalizeAtMs = started + Math.max(0, budgetMs - finalizeReserveMs);
+
+  const defaultMaxSearches = tableTask ? 24 : 18;
+  const rawMaxSearches = env.LINGMING_BENCH_MAX_SEARCHES;
+  let maxSearches = defaultMaxSearches;
+  if (rawMaxSearches !== undefined && rawMaxSearches.trim() !== "") {
+    const parsed = Number(rawMaxSearches);
+    if (Number.isInteger(parsed) && parsed >= 0) maxSearches = parsed;
+  }
+  return { budgetMs, tableTask, finalizeReserveMs, finalizeAtMs, maxSearches };
+}
 
 export interface BenchRunOptions {
   baseUrl: string;
@@ -114,11 +159,11 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   // 预算从 runBench 一开始计算：预检、图片下载和 OCR 都算在题目的总时限内，
   // 避免预检拖很久后模型只剩很少时间（甚至还没进主循环就整题超时）。
   const budgetMs = options.timeoutMs ?? intOr(env.LINGMING_BENCH_TIMEOUT_MS, DEFAULTS.timeoutMs);
-  // 时间预算留足收尾：推理模型单次调用 15~50s，时间收尾最多两轮（首轮 + 一次追问）。
-  // 预留约 70%（上限 120s），约 50s 就停止常规检索并收尾，保证最慢两轮也能在 165s 前结束；
-  // 绝不能在硬超时杀掉在途模型请求，否则平台会报 409「Token 用量异常或尚未结算」。
-  const finalizeReserveMs = Math.min(120_000, Math.max(200, Math.floor(budgetMs * 0.70)));
-  const finalizeAtMs = started + Math.max(0, budgetMs - finalizeReserveMs);
+  // 收尾预留按题型计算（普通题 54s / 表格题 70s，分别不超过预算 42%/50%），
+  // 并让每个工具调用都不越过 finalizeAtMs，避免慢工具吃掉完整表格的生成窗口。
+  // 旧的 min(120s, 70%) 只给 165s 留 49.5s 检索，已导致多跳/表格题数据收集不足。
+  const budgetPlan = planBenchBudget(started, budgetMs, options.task, env);
+  const finalizeAtMs = budgetPlan.finalizeAtMs;
 
   // 每题独立的搜索缓存：同题内重复查询省额度，换题必须清空，防止串题或捏造引用。
   clearSearchCache();
@@ -384,7 +429,8 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       : baseLlm;
   // 最后两轮摘掉工具强制收尾。试过 reserve=3 提前收尾：正确题数反而从 5 掉到 4，
   // 提前掐断搜索比"最后空答复"更伤——模型多搜几轮往往能搜到答案。
-  const llm = new FinalizeLLM(visionLlm, maxTurns);
+  // 每次收尾模型请求限时 30s，超时直接中止并交草稿，避免单次推理拖过硬超时。
+  const llm = new FinalizeLLM(visionLlm, maxTurns, { callTimeoutMs: 30_000 });
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read", "web_list"], {
@@ -393,7 +439,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     // Tavily key 池：支持 LINGMING_TAVILY_KEY / KEY_2..9 / LINGMING_TAVILY_KEYS；
     // 某个 key 额度耗尽或凭据失效时，web_search 内部会自动轮换到下一个 key。
     searchApiKeys: collectTavilyKeys(env),
-    // Firecrawl key：同样 API 型后端，与 Tavily 并行合并扩大召回面。
+    // Firecrawl key 仅保留给显式 provider=firecrawl，不再进入 auto 链并行消耗额度。
     searchFirecrawlKey: pick(env.LINGMING_FIRECRAWL_KEY),
     // DeepSeek 官方 tools 搜索（可选）：仅在显式配置 LINGMING_DEEPSEEK_TOOLS_KEY 时启用。
     searchDeepseekKey: pick(env.LINGMING_DEEPSEEK_TOOLS_KEY),
@@ -468,12 +514,10 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
     }
     if (tool.name === "web_search") {
       // 搜索次数软上限：按查询单位（query + queries 去重截断后）计费，避免一次调用塞多条
-      // 查询绕过上限。无解题会让模型死磕十几二十次，长时间高频请求会触发平台临时代理的
-      // 证书 bug 整题作废。上限内足够正常题拿到答案，无解题则被迫收尾。
-      // 注意不能用 intOr（0 要能表示「不限」之外的语义，这里 0 当非法回退默认）。
-      const raw = env.LINGMING_BENCH_MAX_SEARCHES;
-      const maxSearches =
-        raw === undefined || raw.trim() === "" ? 6 : Math.max(0, Math.floor(Number(raw)) || 0);
+      // 查询绕过上限。正式跑分 6 次上限导致 8/20 题被拦只能猜；现按题型给默认上限
+      // （普通题 18、表格题 24，见 planBenchBudget），并配合 websearch 的 HTML 优先
+      // + 低覆盖才串行调用一次 Tavily/DeepSeek 省额度策略。env 仍可覆盖（0 表示不限）。
+      const maxSearches = budgetPlan.maxSearches;
       if (maxSearches > 0) tools.push(capSearchQueries(tool, maxSearches));
       else tools.push(tool);
       continue;
@@ -569,11 +613,13 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       // 发给模型的上下文做投影压缩：不改 session/轨迹，只压旧工具结果与超长中间推理
       prepareMessages: compactEnabled ? (messages) => compactMessages(messages) : undefined,
       requireToolCall: true,
+      // 工具统一截止到收尾点：单个慢抓取/慢搜索最多跑到 finalizeAtMs，不挤占最终答案生成
+      toolDeadlineAt: finalizeAtMs,
       onEvent,
     });
 
     // 主循环结束后、提交前：选择最佳草稿（不要把占位式答复当答案），
-    // 若格式不符或发现无证据长数字，最多追加一次合并的模型修正；失败/超时保留原草稿。
+    // 若格式不符、表格不完整或发现无证据长数字，最多追加一次合并的模型修正；失败/超时保留原草稿。
     const draft = selectBestDraft(result, session);
     let prepared = draft;
     if (draft && !controller.signal.aborted) {
@@ -585,7 +631,7 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
           session,
           llm: visionLlm,
           signal: controller.signal,
-          timeoutMs: Math.max(800, Math.min(20_000, remainingMs - 5_000)),
+          timeoutMs: Math.max(800, Math.min(30_000, remainingMs - 3_000)),
         });
         if (refined.used) {
           prepared = refined.text;
@@ -895,7 +941,7 @@ function selectBestDraft(result: LoopResult, session: Session): string {
   return "";
 }
 
-/** 提交前最多一次合并修正：只处理格式不合规与无证据长数字；任何失败都保留草稿。 */
+/** 提交前最多一次合并修正：只处理格式不合规、表格不完整与无证据长数字；任何失败都保留草稿。 */
 async function refineDraft(input: {
   draft: string;
   task: string;
@@ -905,7 +951,8 @@ async function refineDraft(input: {
   timeoutMs: number;
 }): Promise<{ text: string; used: boolean; reason: string }> {
   const format = detectFormatRequirements(input.task);
-  const formatIssues = validateAnswerFormat(input.draft, format);
+  // 传入题面以启用表格列名/Top N 行数校验
+  const formatIssues = validateAnswerFormat(input.draft, format, input.task);
   const hasToolEvidence = input.session.messages.some(
     (m) => m.role === "tool" && !m.isError && m.content.length > 20,
   );
@@ -951,8 +998,26 @@ async function refineDraft(input: {
     if (!cleaned || isPlaceholderAnswer(cleaned)) {
       return { text: input.draft, used: false, reason: "修正结果为空/占位，保留原草稿" };
     }
+    // 质量回退保护：修正结果不能比原草稿更差。
+    // 表格题/原草稿有表格时：丢了表格、行数变少或占位单元格变多都不接受，保留原草稿。
+    const originalTable = parseMarkdownTable(input.draft);
+    const cleanedTable = parseMarkdownTable(cleaned);
+    if (format.table && !cleanedTable) {
+      return { text: input.draft, used: false, reason: "修正结果丢失 Markdown 表格，保留原草稿" };
+    }
+    if (originalTable && !cleanedTable) {
+      return { text: input.draft, used: false, reason: "修正结果删掉了原表格，保留原草稿" };
+    }
+    if (originalTable && cleanedTable) {
+      if (cleanedTable.rows.length < originalTable.rows.length) {
+        return { text: input.draft, used: false, reason: "修正结果表格行数减少，保留原草稿" };
+      }
+      if (countTablePlaceholderCells(cleaned) > countTablePlaceholderCells(input.draft)) {
+        return { text: input.draft, used: false, reason: "修正结果表格占位单元格增加，保留原草稿" };
+      }
+    }
     const reasons: string[] = [];
-    if (formatIssues.length > 0) reasons.push(`格式(${formatIssues.length})`);
+    if (formatIssues.length > 0) reasons.push(`格式/表格完整性(${formatIssues.length})`);
     if (unsupportedNumbers.length > 0) reasons.push(`数字(${unsupportedNumbers.join(",")})`);
     return { text: cleaned, used: true, reason: reasons.join("+") };
   } catch (err) {

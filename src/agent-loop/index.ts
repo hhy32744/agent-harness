@@ -52,6 +52,8 @@ export interface LoopDeps {
   prepareMessages?: (messages: Message[]) => Message[];
   /** 评测模式：禁止零工具直接作答，至少调用一次工具后才允许收尾 */
   requireToolCall?: boolean;
+  /** 评测模式：工具调用统一截止时间（绝对毫秒时间戳），单个慢工具不会越过收尾点 */
+  toolDeadlineAt?: number;
   /** 事件外抛，CLI 用来实时打印，测试用来断言 */
   onEvent?: (event: SessionEvent) => void;
 }
@@ -170,6 +172,7 @@ export async function runAgentLoop(deps: LoopDeps): Promise<LoopResult> {
           scope,
           sessionId: session.id,
           signal,
+          deadlineAt: deps.toolDeadlineAt,
           fetch: toolFetch,
           // 把 llm 也透传给工具：read_image 这类「看图」工具需要它做视觉 OCR。
           // 评测环境里就是同一个 baseLlm（走平台代理），不额外新建客户端。

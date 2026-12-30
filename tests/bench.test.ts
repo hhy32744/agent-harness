@@ -23,17 +23,20 @@ import { TraceWriter } from "../src/bench/trace";
 import { buildBenchSystemPrompt } from "../src/bench/prompt";
 import { DEFAULT_FETCH_DENY, capFetchPerHost, capSearchQueries, capToolCalls, isHostDenied } from "../src/bench/tools";
 import { compactBenchAnswer, confirmModel, pickModelId, probeModel, runBench } from "../src/bench/runner";
+import { planBenchBudget } from "../src/bench/runner";
 import { compactMessages } from "../src/bench/compaction";
 import {
   buildRefineInstruction,
+  countTablePlaceholderCells,
   detectFormatRequirements,
   extractEvidence,
   findUnsupportedNumbers,
   isPlaceholderAnswer,
   validateAnswerFormat,
+  validateTableCompleteness,
 } from "../src/bench/postprocess";
 import { clearSearchCache, createWebSearchTool } from "../src/tools/builtin/websearch";
-import { Scope, createWebListTool } from "../src";
+import { Scope, ToolRegistry, createWebListTool } from "../src";
 import { VisionLLM, buildUserContent, isVisionRejection, loadImages, stripImages } from "../src/bench/vision";
 import { DeadlineFinalizeLLM, FinalizeLLM, TIME_FINALIZE_INSTRUCTION } from "../src/bench/finalize";
 import { cosine, tokenize } from "../src/bench/memory";
@@ -941,6 +944,78 @@ test("FinalizeLLM：轮次极小时不会一上来就没收工具", async () => 
   assert.equal(llm.finalizeAt, 2);
 });
 
+test("FinalizeLLM：收尾优先通过 submit_answer 原生工具提交答案", async () => {
+  let seenRequired = false;
+  let seenToolName = "";
+  let n = 0;
+  const inner = {
+    name: "inner",
+    chat: async (req: { toolChoice?: string; tools?: Array<{ name: string }> }) => {
+      n += 1;
+      if (req.toolChoice === "required") {
+        seenRequired = true;
+        seenToolName = req.tools?.[0]?.name ?? "";
+        return {
+          role: "assistant",
+          content: "",
+          toolCalls: [{ id: "s1", name: "submit_answer", args: { answer: "完整最终答案" } }],
+        };
+      }
+      return { role: "assistant", content: "中间步骤", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 2);
+  await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  const reply = await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  assert.equal(seenRequired, true);
+  assert.equal(seenToolName, "submit_answer");
+  assert.equal(reply.content, "完整最终答案");
+  assert.equal(reply.toolCalls.length, 0);
+  assert.equal(n, 2);
+});
+
+test("FinalizeLLM：网关不支持 submit_answer（HTTP 400）时回退旧 toolChoice=none 协议", async () => {
+  let legacyCalls = 0;
+  let n = 0;
+  const inner = {
+    name: "inner",
+    chat: async (req: { toolChoice?: string }) => {
+      n += 1;
+      if (req.toolChoice === "required") throw new Error("LLM HTTP 400 Bad Request: unknown tool");
+      if (req.toolChoice === "none") legacyCalls += 1;
+      return { role: "assistant", content: "回退答案", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 2);
+  await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  const reply = await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  assert.equal(legacyCalls, 1);
+  assert.equal(reply.content, "回退答案");
+  assert.equal(n, 3);
+});
+
+test("FinalizeLLM：收尾单次请求超时直接中止，不再追加重试", async () => {
+  let finalizeCalls = 0;
+  const inner = {
+    name: "inner",
+    chat: async (req: { signal?: AbortSignal; toolChoice?: string }) => {
+      if (req.toolChoice === "required") {
+        finalizeCalls += 1;
+        // 故意不监听 signal：验证 callInner 自身的 Promise.race 超时也能兜住忽略 abort 的客户端
+        return new Promise(() => {});
+      }
+      return { role: "assistant", content: "普通回答", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 2, { callTimeoutMs: 30 });
+  await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  await assert.rejects(
+    () => llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] }),
+    /收尾请求超过 30ms/,
+  );
+  assert.equal(finalizeCalls, 1);
+});
+
 // ---------------------------------------------------------------- 任务记忆
 
 test("memory：中文 bigram 分词，停用词被过滤", () => {
@@ -1268,6 +1343,88 @@ test("postprocess：占位式答复识别、格式校验与无证据数字提取
   assert.match(instruction, /98765/);
 });
 
+test("postprocess：表格占位/空单元格/列数不一致/Top N 行数与表头校验", () => {
+  assert.equal(isPlaceholderAnswer("Retry once."), true);
+  assert.equal(isPlaceholderAnswer("Let me search for the answer."), true);
+  assert.equal(isPlaceholderAnswer("答案是 42"), false);
+
+  const question = "请以 Markdown 表格列出前3名球员，包含列名：排名、姓名、得分";
+  const bad = [
+    "| 排名 | 姓名 | 得分 |",
+    "| --- | --- | --- |",
+    "| 1 | 未核实 | 10 |",
+    "| 2 | 李四 |  |",
+    "| 3 | 王五 | 20 | extra |",
+  ].join("\n");
+  const issues = validateAnswerFormat(bad, { table: true, json: false, list: false }, question);
+  assert.ok(issues.some((item) => /列数/.test(item)));
+  assert.ok(issues.some((item) => /空单元格/.test(item)));
+  assert.ok(issues.some((item) => /占位/.test(item)));
+  assert.equal(countTablePlaceholderCells(bad), 2);
+
+  const short = "| 排名 | 姓名 | 得分 |\n| --- | --- | --- |\n| 1 | 张三 | 10 |";
+  assert.ok(
+    validateTableCompleteness(short, "请以 Markdown 表格列出前3名球员").some((item) => /至少 3 行/.test(item)),
+  );
+  assert.ok(
+    validateTableCompleteness(
+      "| 排名 | 姓名 |\n| --- | --- |\n| 1 | 张三 |",
+      "请以 Markdown 表格列出前2名，包含列名：排名、姓名、得分",
+    ).some((item) => /缺少题目要求的列/.test(item)),
+  );
+});
+
+test("planBenchBudget：普通题/表格题分别预留收尾并按题型给搜索上限", () => {
+  const normal = planBenchBudget(1000, 165_000, "介绍一下湛江的历史", {});
+  assert.equal(normal.tableTask, false);
+  assert.equal(normal.finalizeReserveMs, 54_000);
+  assert.equal(normal.finalizeAtMs, 1000 + 111_000);
+  assert.equal(normal.maxSearches, 18);
+
+  const table = planBenchBudget(1000, 165_000, "请以 Markdown 表格输出结果", {});
+  assert.equal(table.tableTask, true);
+  assert.equal(table.finalizeReserveMs, 70_000);
+  assert.equal(table.finalizeAtMs, 1000 + 95_000);
+  assert.equal(table.maxSearches, 24);
+
+  const small = planBenchBudget(0, 1000, "普通问题", {});
+  assert.ok(small.finalizeAtMs > 0 && small.finalizeAtMs < 1000);
+
+  const override = planBenchBudget(0, 165_000, "普通问题", {
+    LINGMING_BENCH_FINALIZE_RESERVE_MS: "30000",
+    LINGMING_BENCH_MAX_SEARCHES: "0",
+  });
+  assert.equal(override.finalizeReserveMs, 30_000);
+  assert.equal(override.maxSearches, 0);
+});
+
+test("ToolRegistry：单个工具超时不会越过任务 deadlineAt", async () => {
+  const slow = {
+    name: "slow_tool",
+    description: "slow",
+    parameters: { type: "object", properties: {} },
+    timeoutMs: 5000,
+    async run() {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      return { content: "ok" };
+    },
+  };
+  const registry = new ToolRegistry().register(slow as never);
+  const started = Date.now();
+  const res = await registry.invoke(
+    { id: "d1", name: "slow_tool", args: {} },
+    {
+      scope: new Scope({ allowedTools: ["slow_tool"] }),
+      sessionId: "s",
+      deadlineAt: Date.now() + 60,
+      logger: () => {},
+    } as never,
+  );
+  assert.equal(res.isError, true);
+  assert.match(res.content, /超过/);
+  assert.ok(Date.now() - started < 250, `应在 deadlineAt 附近中止，实际 ${Date.now() - started}ms`);
+});
+
 test("compactMessages：旧工具结果裁剪并保留表格/日期行，最近3条、system/user 与 toolCalls 不动", () => {
   const oldBody = `${"开头".repeat(1600)}\n| 字段 | 数值 |\n| --- | --- |\n| 日期 | 2024-09-01 |\n${"尾部".repeat(600)}`;
   const recent = "最近结果".repeat(1000);
@@ -1377,6 +1534,44 @@ test("runBench：提交前修正失败时保留原草稿，不把答案覆盖成
     });
     assert.equal(n, 3);
     assert.equal(result.answer, "答案是 12345");
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("runBench：提交前修正丢失表格/增加占位时保留原草稿", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-bench-refine-table-"));
+  try {
+    let n = 0;
+    const draft = "| 项目 | 数值 |\n| --- | --- |\n| 答案 | 98765 |";
+    const llm = {
+      name: "scripted-refine-table",
+      chat: async () => {
+        n += 1;
+        if (n === 1) {
+          return {
+            role: "assistant" as const,
+            content: "",
+            toolCalls: [{ id: "c1", name: "write_file", args: { path: "12345.txt", text: "x" } }],
+          };
+        }
+        if (n === 2) return { role: "assistant" as const, content: draft, toolCalls: [] };
+        return { role: "assistant" as const, content: "答案 12345（没有表格）", toolCalls: [] };
+      },
+    };
+    const result = await runBench({
+      baseUrl: "http://127.0.0.1:9/v1",
+      apiKey: "key-for-test",
+      model: "test-model",
+      task: "请以 Markdown 表格输出答案，包含列名：项目、数值。",
+      cwd,
+      llm: llm as never,
+      timeoutMs: 30_000,
+      log: () => {},
+    });
+    assert.equal(n, 3);
+    assert.match(result.answer, /\| 项目 \| 数值 \|/);
+    assert.match(result.answer, /98765/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

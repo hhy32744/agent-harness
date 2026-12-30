@@ -257,15 +257,19 @@ cat answer.txt && head -3 trace.jsonl
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `LINGMING_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
-| `LINGMING_BENCH_TIMEOUT_MS` | 150000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
-| `LINGMING_BENCH_MAX_TURNS` | 10 | agent 最大轮次（最后 2 轮收工具） |
-| `LINGMING_BENCH_MAX_TOOL_CALLS` | 20 | 单题工具调用上限 |
+| `LINGMING_BENCH_TIMEOUT_MS` | 165000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
+| `LINGMING_BENCH_FINALIZE_RESERVE_MS` | 普通题 54000 / 表格题 70000 | 收尾预留时间（实际不超过总预算的 42% / 50%）；收尾阶段单次模型请求 30s 超时 |
+| `LINGMING_BENCH_MAX_TURNS` | 12 | agent 最大轮次（最后 2 轮进入收尾） |
+| `LINGMING_BENCH_MAX_TOOL_CALLS` | 28 | 单题工具调用上限 |
+| `LINGMING_BENCH_MAX_SEARCHES` | 普通题 18 / 表格题 24 | 搜索软上限（按查询单位计）；`0` 表示不限 |
 | `LINGMING_BENCH_KEEP_TRACE` | 未设置 | 设为 `1` 时把每题最终轨迹额外备份到系统临时目录，便于复盘 |
 | `LINGMING_BENCH_ECHO` | 未设置 | 自测开关：`1`/`tool`/`long`/`multi`/`answer` 时不调模型，只交一份最小轨迹，用于验证协议 |
 | `LINGMING_BENCH_COMPACT` | 开启 | 设为 `0` 关闭发给模型前的上下文压缩视图（只压缩旧工具结果与超长 assistant 文本，不改轨迹） |
 | `LINGMING_DEEPSEEK_TOOLS_KEY` | 未设置 | 可选：配置后启用 DeepSeek 官方 `/v1/tools/search` 与 `/v1/tools/fetch`；不配置则完全不参与，不占用平台模型 key |
-| `LINGMING_ENABLE_API_SEARCH` | 关闭 | 设为 `1` 才把已配置凭据的 API 搜索后端（Tavily / DeepSeek tools / 允许时的 Firecrawl）加入自动链 |
+| `LINGMING_ENABLE_API_SEARCH` | 关闭 | 设为 `1` 时允许 auto 链在免费 HTML 覆盖不足时串行补救一次 API（Tavily → DeepSeek，Tavily 用 `basic` 且不带 answer）；Firecrawl 不自动加入，只在显式 `provider=firecrawl` 时使用 |
+| `LINGMING_API_SEARCH_MODE` | 未设置 | 设为 `primary` 可恢复旧行为（auto 首次就并行调用所有 API 后端，不先跑 HTML） |
+| `LINGMING_ENABLE_SO_API_FALLBACK` | 未设置 | 设为 `1` 才允许健康 360 引擎参与“开启 API 搜索后的 HTML 优先”阶段；默认跳过 `m.so.com` 以避开评测代理证书链问题 |
 | `LINGMING_BENCH_MAX_TAVILY_EXTRACTS` | 2 | 单题 `web_fetch` 最多消耗几次 Tavily Extract 回退额度；`LINGMING_ENABLE_TAVILY_EXTRACT=0` 可关闭 |
 | `LINGMING_BENCH_MAX_DEEPSEEK_FETCHES` | 2 | 单题 `web_fetch` 最多消耗几次 DeepSeek tools fetch 回退；`LINGMING_ENABLE_DEEPSEEK_FETCH=0` 可关闭 |
 
-提交前会做一次通用校验：拒绝把占位式答复当答案，若题目显式要求 Markdown 表格 / JSON / 列表而草稿不合规，或答案里的长数字没有工具证据支持，会合并为最多一次模型修正；修正失败/超时保留原草稿。
+提交前会做一次通用校验：拒绝把占位式答复当答案；若题目显式要求 Markdown 表格 / JSON / 列表而草稿不合规，或 Markdown 表格存在空单元格、未核实等占位单元格、列数不一致、Top N 行数不足/表头缺列，或答案里的长数字没有工具证据支持，会合并为最多一次模型修正；修正结果若丢失表格、行数减少或占位单元格增加则保留原草稿。收尾阶段优先通过 `submit_answer` 原生工具（`tool_choice:"required"`）提交答案，网关不支持时回退旧的纯文本收尾协议。
