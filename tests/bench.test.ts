@@ -1046,6 +1046,31 @@ test("FinalizeLLM：收尾单次请求超时直接中止，不再追加重试", 
   assert.equal(finalizeCalls, 1);
 });
 
+test("FinalizeLLM：收尾请求超时可动态读取剩余预算，而不是固定 30s 硬切", async () => {
+  let timeoutCalls = 0;
+  const inner = {
+    name: "inner",
+    chat: async (req: { signal?: AbortSignal; toolChoice?: string }) => {
+      if (req.toolChoice === "required") {
+        return new Promise(() => {});
+      }
+      return { role: "assistant", content: "普通回答", toolCalls: [] };
+    },
+  };
+  const llm = new FinalizeLLM(inner as never, 2, {
+    callTimeoutMs: () => {
+      timeoutCalls += 1;
+      return 25;
+    },
+  });
+  await llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] });
+  await assert.rejects(
+    () => llm.chat({ messages: IMAGE_MSG(), tools: [{ name: "web_search" } as never] }),
+    /收尾请求超过 25ms/,
+  );
+  assert.ok(timeoutCalls >= 1);
+});
+
 // ---------------------------------------------------------------- 任务记忆
 
 test("memory：中文 bigram 分词，停用词被过滤", () => {
@@ -1407,8 +1432,8 @@ test("postprocess：表格占位/空单元格/列数不一致/Top N 行数与表
 test("planBenchBudget：普通题/表格题分别预留收尾并按题型给搜索上限", () => {
   const normal = planBenchBudget(1000, 165_000, "介绍一下湛江的历史", {});
   assert.equal(normal.tableTask, false);
-  assert.equal(normal.finalizeReserveMs, 54_000);
-  assert.equal(normal.finalizeAtMs, 1000 + 111_000);
+  assert.equal(normal.finalizeReserveMs, 66_000);
+  assert.equal(normal.finalizeAtMs, 1000 + 99_000);
   assert.equal(normal.maxSearches, 18);
 
   const table = planBenchBudget(1000, 165_000, "请以 Markdown 表格输出结果", {});

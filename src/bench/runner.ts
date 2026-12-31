@@ -78,7 +78,8 @@ export interface BenchBudgetPlan {
  * 正式跑分（165s 预算）旧逻辑用 min(120s, 70%) 预留收尾，等于只有约 49.5s 检索，
  * 多跳/多行表格题还没收集全数据就被迫收尾；而 20 题里 8 题撞到 6 次搜索上限，
  * 模型只能猜或写“未核实”。现在：
- *   - 普通题：预留 54s 收尾（≤42% 预算），165s 下检索约 111s；
+ *   - 普通题：预留 66s 收尾（≤42% 预算），165s 下检索约 99s；留足时间让复杂题的
+ *     submit_answer 收尾请求一次完成，避免 30s 硬切导致请求被中止、平台 409 拒收；
  *   - 表格题：预留 70s 收尾（≤50% 预算），给完整 Markdown 表格留足生成时间；
  *   - 搜索默认上限：普通题 18、表格题 24 个查询单位（env 可覆盖，0 不限）。
  */
@@ -92,7 +93,7 @@ export function planBenchBudget(
   const rawReserve = env.LINGMING_BENCH_FINALIZE_RESERVE_MS;
   const parsedReserve = rawReserve ? Number(rawReserve) : Number.NaN;
   const envReserve = Number.isFinite(parsedReserve) && parsedReserve > 0 ? Math.floor(parsedReserve) : undefined;
-  const desiredReserve = envReserve ?? (tableTask ? 70_000 : 54_000);
+  const desiredReserve = envReserve ?? (tableTask ? 70_000 : 66_000);
   const reserveCap = Math.floor(budgetMs * (tableTask ? 0.50 : 0.42));
   const finalizeReserveMs = Math.max(200, Math.min(desiredReserve, reserveCap));
   const finalizeAtMs = started + Math.max(0, budgetMs - finalizeReserveMs);
@@ -429,8 +430,12 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
       : baseLlm;
   // 最后两轮摘掉工具强制收尾。试过 reserve=3 提前收尾：正确题数反而从 5 掉到 4，
   // 提前掐断搜索比"最后空答复"更伤——模型多搜几轮往往能搜到答案。
-  // 每次收尾模型请求限时 30s，超时直接中止并交草稿，避免单次推理拖过硬超时。
-  const llm = new FinalizeLLM(visionLlm, maxTurns, { callTimeoutMs: 30_000 });
+  // 每次收尾模型请求的限时按剩余总预算动态计算（只留 2.5s 给结果落盘/输出），
+  // 不再固定 30s：固定值会把复杂题的 submit_answer 请求提前中止，平台收不到结算用量而 409。
+  const finalizeCallDeadlineMs = started + budgetMs - 2_500;
+  const llm = new FinalizeLLM(visionLlm, maxTurns, {
+    callTimeoutMs: () => Math.max(1_000, finalizeCallDeadlineMs - Date.now()),
+  });
 
   // ---- 工具：文件工具在前，网页工具在后（模型更倾向先落文件） ----
   const toolset = createToolset([...DEFAULT_TOOL_NAMES, "web_read", "web_list"], {
@@ -592,7 +597,11 @@ export async function runBench(options: BenchRunOptions): Promise<BenchRunResult
   const controller = new AbortController();
   const hardRemainingMs = Math.max(1_000, budgetMs - (Date.now() - started));
   const timer = setTimeout(() => controller.abort(new Error(`本题超过 ${budgetMs}ms 预算`)), hardRemainingMs);
-  const deadlineLlm = new DeadlineFinalizeLLM(llm, finalizeAtMs);
+  // 提前停止发起新的常规模型调用：单次调用实测可能花 30s+，若它跨过收尾点才返回，
+  // 工具会被拒且只剩很少时间给最终答案（第 13 题就是这样把收尾时间耗到 2.5s）。
+  // 提前量取预算的 20%（上限 35s），短预算测试按比例缩小。
+  const deadlineMarginMs = Math.min(35_000, Math.floor(budgetMs * 0.2));
+  const deadlineLlm = new DeadlineFinalizeLLM(llm, finalizeAtMs, () => Date.now(), deadlineMarginMs);
 
   const compactEnabled = env.LINGMING_BENCH_COMPACT !== "0";
   let result: LoopResult;

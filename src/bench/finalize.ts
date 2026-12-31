@@ -11,9 +11,14 @@
  *      表格题尤其容易拖到硬超时。收尾优先走一个只暴露 `submit_answer` 的原生工具（强制工具调用），
  *      让网关直接返回带 answer 字段的 tool_calls；网关不支持或返回异常时再退回旧协议。
  *
- * 收尾阶段每次模型请求都有单次超时上限（默认 30s），超时直接中止本次请求而不是继续追加请求，
- * 确保在 Runner 的 180s 硬限制前把结果块交出去（避免 409「Token 用量尚未结算」）。
+ * 收尾阶段每次模型请求的超时按剩余总预算动态计算（由下层传入），到点直接中止本次请求，
+ * 把最后的时间留给上层输出结果块，确保在 Runner 的 180s 硬限制前交卷。不能再用固定的
+ * 30s：复杂的多跳/枚举题在 submit_answer 强制结构化收尾时推理可能超过 30s，提前中止请求
+ * 会让平台拿不到本次调用的结算用量并返回 409「Token 用量异常或尚未结算」，整题被拒重做。
  */
+import { appendFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChatRequest, LLMClient } from "../llm/types";
 import type { AssistantMessage, Message, ToolCall } from "../types";
 import type { ToolSpec } from "../tools/types";
@@ -27,10 +32,10 @@ export interface FinalizeOptions {
   /** 模型仍想调工具时最多再追问几次，默认 2 */
   maxRetries?: number;
   /**
-   * 收尾阶段单次模型请求超时（毫秒），默认 30000。
+   * 收尾阶段单次模型请求超时（毫秒），默认 55000；可传函数按当前剩余总预算动态取值。
    * 到点直接中止本次请求，把剩余时间留给上层提交已有草稿。
    */
-  callTimeoutMs?: number;
+  callTimeoutMs?: number | (() => number);
   /** 是否优先使用 submit_answer 原生工具收尾；默认 true，测试/排障可显式关闭 */
   submitTool?: boolean;
 }
@@ -68,7 +73,19 @@ export const SUBMIT_ANSWER_TOOL: ToolSpec = {
   },
 };
 
-const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const DEFAULT_CALL_TIMEOUT_MS = 55_000;
+/** 剩余预算低于该值时不再发起新的收尾重试，避免请求被中止导致平台 409。 */
+const MIN_RETRY_CALL_BUDGET_MS = 12_000;
+
+/** 排障开关：仅记录结构信息（耗时/工具名/长度），不写答案正文。 */
+function debugFinalize(event: Record<string, unknown>): void {
+  if (process.env.LINGMING_FINALIZE_DEBUG !== "1") return;
+  try {
+    appendFileSync(join(tmpdir(), "lingming-finalize-debug.log"), `${new Date().toISOString()} ${JSON.stringify(event)}\n`, "utf8");
+  } catch {
+    /* 排障日志失败不影响作答 */
+  }
+}
 
 /** 网关漏出来的 DSML 工具调用语法（<｜DSML｜ calls>...<｜DSML｜ invoke name="x">...） */
 function parseDsml(content: string): { text: string; toolCalls: ToolCall[] } {
@@ -137,13 +154,18 @@ export class FinalizeLLM implements LLMClient {
    * 发一次收尾模型请求，并给本次请求单独套超时。
    * 外层的 abort 信号仍然生效；如果是本方法因超时主动中止，抛出带标记的错误让调用方停止追加请求。
    */
+  private callTimeoutMs(): number {
+    const configured = typeof this.opts.callTimeoutMs === "function" ? this.opts.callTimeoutMs() : this.opts.callTimeoutMs;
+    return configured ?? DEFAULT_CALL_TIMEOUT_MS;
+  }
+
   private async callInner(
     req: ChatRequest,
     messages: Message[],
     tools: ToolSpec[],
     toolChoice: ChatRequest["toolChoice"],
   ): Promise<AssistantMessage> {
-    const timeoutMs = this.opts.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+    const timeoutMs = this.callTimeoutMs();
     const outer = req.signal;
     const controller = new AbortController();
     let timedOut = false;
@@ -189,6 +211,15 @@ export class FinalizeLLM implements LLMClient {
   private async finalize(req: ChatRequest, instruction: string, maxRetriesOverride?: number): Promise<AssistantMessage> {
     const base: Message[] = [...req.messages, { role: "system", content: instruction }];
     const maxRetries = maxRetriesOverride ?? this.opts.maxRetries ?? 2;
+    const startedAt = Date.now();
+    const summary = (raw: AssistantMessage): Record<string, unknown> => ({
+      contentLen: raw.content.length,
+      toolCalls: raw.toolCalls.map((c) => c.name),
+      answerArgLen: typeof raw.toolCalls.find((c) => c.name === SUBMIT_ANSWER_TOOL.name)?.args?.answer === "string"
+        ? String(raw.toolCalls.find((c) => c.name === SUBMIT_ANSWER_TOOL.name)?.args?.answer).length
+        : 0,
+    });
+    debugFinalize({ stage: "start", forcedTime: maxRetriesOverride !== undefined, budgetMs: this.callTimeoutMs(), maxRetries });
     let reply: AssistantMessage | undefined;
 
     // 1) 首选：只暴露 submit_answer 工具并强制调用，让模型把最终答案放进参数里。
@@ -198,25 +229,43 @@ export class FinalizeLLM implements LLMClient {
         const raw = await this.callInner(req, base, [SUBMIT_ANSWER_TOOL], "required");
         const normalized = normalize(raw);
         const submitted = extractSubmittedAnswer(normalized);
+        debugFinalize({ stage: "primary_ok", ms: Date.now() - startedAt, submitted: submitted !== null, raw: summary(raw) });
         if (submitted !== null) return { ...normalized, content: submitted, toolCalls: [] };
         if (normalized.toolCalls.length === 0 && normalized.content.trim() !== "") return normalized;
         reply = normalized;
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        debugFinalize({ stage: "primary_err", ms: Date.now() - startedAt, msg });
         // 真正超时/外部取消就直接抛出，不再发第二轮把时间拖过 deadline；
         // 网关拒绝未知工具（HTTP 400 等快速失败）则退回旧的 toolChoice=none 协议。
-        if (req.signal?.aborted || /收尾请求超过/.test(err instanceof Error ? err.message : String(err))) throw err;
+        if (req.signal?.aborted || /收尾请求超过/.test(msg)) throw err;
         reply = undefined;
       }
     }
 
     if (!reply) {
-      reply = normalize(await this.callInner(req, base, req.tools, "none"));
+      const remaining = this.callTimeoutMs();
+      if (remaining < MIN_RETRY_CALL_BUDGET_MS) {
+        debugFinalize({ stage: "fallback_skip", remaining });
+        reply = { role: "assistant", content: "", toolCalls: [] };
+      } else {
+        debugFinalize({ stage: "fallback_start", remaining });
+        reply = normalize(await this.callInner(req, base, req.tools, "none"));
+        debugFinalize({ stage: "fallback_ok", ms: Date.now() - startedAt, raw: summary(reply) });
+      }
     }
 
     // 2) 旧协议兜底：模型仍想调工具或只写思考时，回灌“工具已停用”再追问；
     //    submit_answer 返回其它工具调用也落到这里，按旧协议消化。
     for (let round = 0; round < maxRetries; round += 1) {
       if (reply.toolCalls.length === 0 && reply.content.trim() !== "") break;
+      const remaining = this.callTimeoutMs();
+      if (remaining < MIN_RETRY_CALL_BUDGET_MS) {
+        // 剩余预算不够再跑一次完整请求：直接带着现有内容收尾。
+        // 绝不能发起一个几秒后必被中止的请求——平台会因用量未结算 409 拒收整题。
+        debugFinalize({ stage: "retry_skip", round, remaining, hadToolCalls: reply.toolCalls.length > 0 });
+        break;
+      }
       let retryMessages: Message[];
       if (reply.toolCalls.length > 0) {
         // 不真的执行工具：伪造一条「工具已停用」的工具结果，让模型回到纯文本作答
@@ -246,6 +295,7 @@ export class FinalizeLLM implements LLMClient {
         ];
       }
       reply = normalize(await this.callInner(req, retryMessages, req.tools, "none"));
+      debugFinalize({ stage: "retry_ok", round, ms: Date.now() - startedAt, raw: summary(reply) });
     }
 
     if (reply.toolCalls.length > 0) {
@@ -267,12 +317,17 @@ export class DeadlineFinalizeLLM implements LLMClient {
     private readonly inner: FinalizeLLM,
     private readonly deadlineAt: number,
     private readonly now: () => number = () => Date.now(),
+    /**
+     * 提前量：常规模型请求通常要 6~35s，临近截止前才发起会在收尾点之后才返回，
+     * 导致工具被拒后只剩极短的收尾时间。剩余时间不足这个提前量时直接进入收尾。
+     */
+    private readonly marginMs = 0,
   ) {
     this.name = inner.name;
   }
 
   async chat(req: ChatRequest): Promise<AssistantMessage> {
-    if (this.now() >= this.deadlineAt) {
+    if (this.now() + this.marginMs >= this.deadlineAt) {
       return this.inner.finalizeNow(req, TIME_FINALIZE_INSTRUCTION);
     }
     return this.inner.chat(req);

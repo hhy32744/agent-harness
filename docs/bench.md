@@ -261,7 +261,7 @@ cat answer.txt && head -3 trace.jsonl
 | --- | --- | --- |
 | `LINGMING_BENCH_MODEL` | 探测 `/models` | 强制模型名，跳过探测 |
 | `LINGMING_BENCH_TIMEOUT_MS` | 165000 | 单题总预算；平台 websearch-bench 限时 180s，必须留出收尾余量 |
-| `LINGMING_BENCH_FINALIZE_RESERVE_MS` | 普通题 54000 / 表格题 70000 | 收尾预留时间（实际不超过总预算的 42% / 50%）；收尾阶段单次模型请求 30s 超时 |
+| `LINGMING_BENCH_FINALIZE_RESERVE_MS` | 普通题 66000 / 表格题 70000 | 收尾预留时间（实际不超过总预算的 42% / 50%）；收尾阶段单次模型请求超时按剩余总预算动态计算，到预算前 2.5s 截止 |
 | `LINGMING_BENCH_MAX_TURNS` | 12 | agent 最大轮次（最后 2 轮进入收尾） |
 | `LINGMING_BENCH_MAX_TOOL_CALLS` | 28 | 单题工具调用上限 |
 | `LINGMING_BENCH_MAX_SEARCHES` | 普通题 18 / 表格题 24 | 搜索软上限（按查询单位计）；`0` 表示不限 |
