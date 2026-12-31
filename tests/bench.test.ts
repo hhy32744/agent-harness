@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -42,6 +42,7 @@ import { DeadlineFinalizeLLM, FinalizeLLM, TIME_FINALIZE_INSTRUCTION } from "../
 import { cosine, tokenize } from "../src/bench/memory";
 import { getPlaybook, listPlaybooks } from "../src/bench/playbooks";
 import type { AssistantMessage, Message } from "../src/types";
+import { makeSimplePdf } from "./pdf-fixture";
 
 // ---------------------------------------------------------------- 纯函数层
 
@@ -95,9 +96,13 @@ test("提示词按是否允许抓取分支：关掉时不再教模型去 web_fet
   const base = { cwd: "X", tools: [], maxTurns: 8, maxToolCalls: 14 };
   const withFetch = buildBenchSystemPrompt({ ...base, allowFetch: true });
   assert.match(withFetch, /web_fetch/);
+  assert.match(withFetch, /render=true/);
+  assert.match(withFetch, /PDF/);
+  assert.match(withFetch, /query=/);
 
   const noFetch = buildBenchSystemPrompt({ ...base, allowFetch: false });
   assert.doesNotMatch(noFetch, /web_fetch/);
+  assert.doesNotMatch(noFetch, /render=true/);
   assert.match(noFetch, /不能抓取网页正文/);
   // 不传等于允许（交互/测试场景保持原行为）
   assert.match(buildBenchSystemPrompt(base), /web_fetch/);
@@ -283,6 +288,31 @@ test("write_file：正常写入成功，越界写入被拒绝", async () => {
     assert.equal(bad.isError, true);
     assert.match(bad.content, /\[scope\]/);
     assert.equal(existsSync(join(cwd, "..", "escape.txt")), false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("read_file：PDF 自动转文本，query 只返回命中行上下文", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "lingming-pdf-"));
+  try {
+    writeFileSync(
+      join(cwd, "report.pdf"),
+      makeSimplePdf(["Annual Report 2026", "Total Revenue 2025: 98765", "Net Profit 2026: 12345"]),
+    );
+    const [, read] = createBenchTools({ cwd });
+    const full = await read!.run({ path: "report.pdf" }, {} as never);
+    assert.equal(full.isError, undefined);
+    assert.match(full.content, /PDF 已转文本：共 1 页/);
+    assert.match(full.content, /98765/);
+
+    const hit = await read!.run({ path: "report.pdf", query: "\"Profit 2026\"" }, {} as never);
+    assert.match(hit.content, /命中 1 行/);
+    assert.match(hit.content, /12345/);
+
+    const miss = await read!.run({ path: "report.pdf", query: "不存在的字段" }, {} as never);
+    assert.match(miss.content, /命中 0 行/);
+    assert.match(miss.content, /未命中关键词/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

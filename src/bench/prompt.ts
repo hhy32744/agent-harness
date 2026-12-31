@@ -45,7 +45,7 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     toolLines,
     "",
     "## 附件怎么处理",
-    "- 提示词里 `![附件 N](链接)` 是图片，`[附件 N](链接)` 是普通文件（CSV、PDF、表格等）。",
+    "- 提示词里 `![附件 N](链接)` 是图片，`[附件 N](链接)` 是普通文件（CSV、PDF、表格等）；PDF 下载后 read_file 会自动抽取文本层，可用 query 参数定位具体数字或条款。",
     allowFetch
       ? "- 要读文件内容：先用 fetch_to_file 下载到工作目录，再用 read_file 读；文件很大时只读需要的片段。网页下载的 HTML 文件头部通常是导航/菜单（可能占几万字节），正文在文件后半段——read_file 支持用 `offset` 参数从指定字节位置开始读，先小量读摸清正文位置，再设 offset 跳过导航直接读正文。"
       : "- 本题不能联网抓取附件；如果附件内容没有随消息提供，请基于可见信息作答并说明限制。",
@@ -79,6 +79,8 @@ export function buildBenchSystemPrompt(opts: BenchPromptOptions): string {
     ...(allowFetch
       ? [
           "- 需要页面正文时可使用 web_fetch；返回里通常带有 `links`、`pagination` 与 `searchForms`，可直接据此翻页、选择后续页面或拼站内查询；有 `tables` 时优先用其核对表格数据与列名。",
+          "- 直连抓取返回 403、人机验证、空壳页、正文过短或页面明显依赖 JS 渲染时，可在换来源前对该 URL 调用一次 web_fetch(url, render=true) 走外部渲染（每题有次数上限，默认最多 2 次）；渲染仍失败就放弃该站。",
+          "- 抓到 PDF/财报/公告时 web_fetch 会自动抽文本层；也可先 fetch_to_file 下载，再用 read_file(path, query=\"关键词\") 在 PDF 或长文中只读命中行及上下文，查数字/条款时不要整篇灌入。",
           "- 搜到多个候选页面需要同时预读时，可用 web_fetch(urls=[...]) 一次并行抓取（最多 5 个 URL，各页自动分配长度预算）；长页面只关心某几个关键词/字段时传 focus（人名、指标、日期、列名等），会按相关度节选最匹配的段落窗口。",
           "- 正文被截断且题面所需的关键数字/结论尚未出现时，可提高 maxBytes 重新抓取同一页面，并查看返回中的统计摘要。",
           "- web_fetch 返回 `truncated=true` 和 `nextOffset` 时，表示全文已缓存在本题内；请用 web_read(url, offset, limit) 继续读后续内容，不要重新抓同一 URL。",

@@ -12,9 +12,10 @@
  * 安全边界和 Scope 的定位一致：只做判定与约束，不越权。所有路径都必须落在 cwd 内，
  * `..` 与绝对路径逃逸一律拒绝 —— 评测机是临时目录，但 agent 不该有能力写出去。
  */
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { ToolDefinition, ToolResult } from "../tools/types";
+import { extractPdfText, grepTextContext, isPdfBuffer } from "../tools/builtin/pdf";
 import { getPlaybook, listPlaybooks } from "./playbooks";
 
 export interface Artifact {
@@ -379,22 +380,27 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
   const readFileTool: ToolDefinition = {
     name: "read_file",
     description:
-      "读取本题工作目录内的文本文件（最多约 40 万字节），用于核对刚写入或下载的内容。支持 offset 从指定字节位置开始读，方便跳过文件头部的导航/菜单直接读正文。",
+      "读取本题工作目录内的文件：文本文件按字节读（最多约 40 万字节），PDF 自动抽取文本层。支持 offset 从指定位置开始读，避免被文件头部导航/菜单淹没；支持 query 在长文/PDF 中只返回命中行及上下文，查具体数字、条款、人名时比整篇读更省上下文。",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "相对本题工作目录的文件路径" },
-        max_bytes: { type: "number", description: "最多读取多少字节，默认 400000" },
+        max_bytes: { type: "number", description: "最多返回多少字节/字符，默认 400000" },
         offset: {
           type: "number",
           description:
-            "从文件第几个字节开始读（默认 0 从头读）。网页下载的 HTML 文件头部常是导航/菜单，正文在后面，可先用小 max_bytes 摸清结构，再设 offset 跳过导航直接读正文。",
+            "从文件第几个位置开始读（默认 0 从头读；文本按字节，PDF 按提取后字符）。网页下载的 HTML 文件头部常是导航/菜单，正文在后面，可先用小 max_bytes 摸清结构，再设 offset 跳过导航直接读正文。",
+        },
+        query: {
+          type: "string",
+          description:
+            "可选：在长文本或 PDF 里查关键词/字段（空格分隔多个词，命中任一即返回），只返回命中行及上下文字符；适合查财报数字、公告条款、表格某一行。",
         },
       },
       required: ["path"],
       additionalProperties: false,
     },
-    run(input) {
+    async run(input) {
       const rel = typeof input.path === "string" ? input.path : "";
       const target = resolveInside(cwd, rel);
       if (!target) return { content: `[scope] 拒绝读取 ${rel}：路径必须落在本题工作目录内`, isError: true };
@@ -416,12 +422,75 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
         0,
         typeof input.offset === "number" && Number.isFinite(input.offset) ? Math.floor(input.offset) : 0,
       );
+      const query = typeof input.query === "string" ? input.query.trim() : "";
+
+      const isPdfFile = (() => {
+        if (/\.pdf$/i.test(rel)) return true;
+        let fd: number | undefined;
+        try {
+          fd = openSync(target, "r");
+          const head = Buffer.alloc(1024);
+          const n = readSync(fd, head, 0, head.length, 0);
+          return isPdfBuffer(head.subarray(0, n));
+        } catch {
+          return false;
+        } finally {
+          if (fd !== undefined) {
+            try {
+              closeSync(fd);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      })();
+
+      if (isPdfFile) {
+        let pdf;
+        try {
+          pdf = await extractPdfText(readFileSync(target), { maxPages: 80, maxChars: MAX_READ_BYTES * 2 });
+        } catch (err) {
+          return {
+            content: `[error] PDF 解析失败：${rel}（${err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120)}）`,
+            isError: true,
+          };
+        }
+        if (!pdf.text.trim()) {
+          return {
+            content: `[error] PDF 没有可提取的文本层（可能是扫描件、纯图片或加密文件）：${rel}。请换一个来源，或用读图工具分析图片附件。`,
+            isError: true,
+          };
+        }
+        const pagesNote =
+          pdf.extractedPages < pdf.totalPages
+            ? `提取前 ${pdf.extractedPages}/${pdf.totalPages} 页`
+            : `共 ${pdf.totalPages} 页`;
+        const pdfHeader = `[PDF 已转文本：${pagesNote}${pdf.truncated ? "，内容较长已截断" : ""}]\n`;
+        if (query) {
+          const g = grepTextContext(pdf.text, query, { maxChars: limit });
+          const body = g.output || "(未命中关键词，可换更短的关键词或省略 query 读取正文)";
+          return {
+            content: `${pdfHeader}query: "${query}" 命中 ${g.hits} 行（全文 ${g.totalLines} 行）\n${body}`,
+          };
+        }
+        const start = Math.min(offset, pdf.text.length);
+        const part = pdf.text.slice(start, start + limit);
+        const headNote = start > 0 ? `\n...[已从第 ${start} 个字符开始读取]` : "";
+        const truncated = start + limit < pdf.text.length ? `\n...[已截断，全文共 ${pdf.text.length} 字符，还有 ${pdf.text.length - start - limit} 字符未读]` : "";
+        return { content: pdfHeader + headNote + part + truncated };
+      }
+
       const start = Math.min(offset, stat.size);
       const buf = readFileSync(target).subarray(start, start + limit);
       if (buf.includes(0)) {
         return { content: `[error] ${rel} 看起来是二进制文件（${stat.size} 字节），无法按文本读取`, isError: true };
       }
       const text = buf.toString("utf8");
+      if (query) {
+        const g = grepTextContext(text, query, { maxChars: limit });
+        const body = g.output || "(未命中关键词，可换更短的关键词或省略 query 读取正文)";
+        return { content: `query: "${query}" 命中 ${g.hits} 行（已读范围共 ${g.totalLines} 行）\n${body}` };
+      }
       const headNote = start > 0 ? `\n...[已从第 ${start} 字节开始读取]` : "";
       const truncated = start + limit < stat.size ? `\n...[已截断，文件共 ${stat.size} 字节，还有 ${stat.size - start - limit} 字节未读]` : "";
       return { content: headNote + text + truncated };
@@ -478,7 +547,7 @@ export function createBenchTools(options: BenchToolOptions): ToolDefinition[] {
   const fetchToFileTool: ToolDefinition = {
     name: "fetch_to_file",
     description:
-      "把提示词里的附件链接下载到本题工作目录（二进制也支持），返回本地路径与字节数。CSV/Excel/PDF 等文件先下载再 read_file 或交给写文件工具整理。",
+      "把提示词里的附件链接下载到本题工作目录（二进制也支持），返回本地路径与字节数。CSV/Excel/PDF 等文件先下载再 read_file；PDF 会自动转文本，可用 read_file(path, query=...) 定位具体数字或条款。",
     parameters: {
       type: "object",
       properties: {

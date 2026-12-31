@@ -11,6 +11,7 @@ import { decodeHtmlBytes, extractHtmlTables, extractPaginationLinks, htmlToText,
 import { readNumber as num, readString as str, stripTags } from "./params";
 import { analyzeLineChartPng } from "./chart-pixels";
 import { collectTavilyKeys } from "./websearch";
+import { extractPdfText, looksLikePdf } from "./pdf";
 import {
   PageCache,
   type CachedLink,
@@ -768,6 +769,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache(), options: 
       "多个候选 URL 需要在同一步并行预读时，可传 urls 字符串数组（最多 5 个，各页自动分配输出预算）；" +
       "长文只关心某几个关键词/字段时传 focus（如人名、指标、日期），会按相关度节选最匹配的段落窗口，避免整页灌入上下文。" +
       "相同 URL 本题内会复用缓存，不重复出网。需要原始 HTML（例如交给 extract_links）时传 raw=true，此时返回 {...,html}。" +
+      "响应是 PDF 时会自动抽取文本层并缓存，可继续用 web_read/focus 检索数字与条款。" +
       "抓取前会检查作用域（禁止站点/允许主机）与单主机次数上限；重定向后的最终主机同样受约束。",
     parameters: {
       type: "object",
@@ -790,7 +792,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache(), options: 
         render: {
           type: "boolean",
           description:
-            "true 时优先用无头浏览器/阅读服务渲染页面并返回 Markdown（适合需要 JS 渲染的页面，或直接抓取失败/被拦截的站点）；渲染失败会继续尝试直连",
+            "true 时优先用无头浏览器/阅读服务渲染页面并返回 Markdown（适合需要 JS 渲染的页面，或直连返回 403/验证页/空壳页的站点，每题有次数上限）；渲染失败会继续尝试直连",
         },
       },
       required: [],
@@ -959,7 +961,7 @@ export function createFetchUrlTool(cache: PageCache = new PageCache(), options: 
           doFetch,
           rawUrl,
           {
-            headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml" },
+            headers: { "user-agent": USER_AGENT, accept: "text/html,application/xhtml+xml,application/pdf" },
             redirect: "follow",
           },
           10_000,
@@ -1017,6 +1019,71 @@ export function createFetchUrlTool(cache: PageCache = new PageCache(), options: 
       const statusLooksBlocked = resp.status === 202 || resp.status === 403 || resp.status === 429 || resp.status >= 500;
       // 404/410 是确定性消失，不要浪费 Tavily/Firecrawl/Jina 额度去兜底。
       const noFallbackStatus = resp.status === 404 || resp.status === 410;
+
+      // PDF/财报/公告：在内存里抽文本层，按普通长文缓存，后续可 web_read/focus。
+      if (resp.ok && looksLikePdf(contentType, finalUrl.toString(), buf)) {
+        try {
+          const pdf = await extractPdfText(buf, { maxPages: 80, maxChars: 200_000 });
+          const text = pdf.text.trim();
+          if (!text) {
+            const payload = {
+              url: finalUrl.toString(),
+              status: resp.status,
+              contentType: contentType || "application/pdf",
+              bytes: buf.byteLength,
+              isPdf: true,
+              pdfPages: pdf.totalPages,
+              failed: true,
+              hint: "PDF 没有可提取的文本层（可能是扫描件、纯图片或加密文件）。请换一个来源；如果题目另有图片附件，可用读图工具分析。",
+            };
+            return { content: JSON.stringify(payload), isError: false };
+          }
+          const page: CachedPage = {
+            requestedUrl: rawUrl,
+            finalUrl: finalUrl.toString(),
+            status: resp.status,
+            contentType: contentType || "application/pdf",
+            bytes: buf.byteLength,
+            text,
+            totalChars: text.length,
+            links: [],
+            searchForms: [],
+            statSnippets: extractStatSnippets(text),
+            via: "pdf",
+            fetchedAt: Date.now(),
+          };
+          cache.set(rawUrl, page);
+          ctx.logger("fetch.pdf", {
+            url: finalUrl.toString(),
+            bytes: buf.byteLength,
+            pages: pdf.totalPages,
+            extractedPages: pdf.extractedPages,
+            chars: text.length,
+            truncated: pdf.truncated,
+          });
+          return {
+            content: JSON.stringify({
+              ...pageResponse(page, { maxTextChars: limit, focus }),
+              isPdf: true,
+              pdfPages: pdf.totalPages,
+              pdfPagesExtracted: pdf.extractedPages,
+              ...(pdf.truncated ? { pdfTruncated: true } : {}),
+            }),
+            isError: false,
+          };
+        } catch (err) {
+          const payload = {
+            url: finalUrl.toString(),
+            status: resp.status,
+            contentType: contentType || "application/pdf",
+            bytes: buf.byteLength,
+            isPdf: true,
+            failed: true,
+            hint: `PDF 解析失败（${err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120)}）。请换一个来源或尝试下载后 read_file。`,
+          };
+          return { content: JSON.stringify(payload), isError: false };
+        }
+      }
 
       // 默认只回填正文：整页 HTML 是评测里最大的 token 浪费源。
       if (!rawRequested && looksLikeHtml(contentType, buf)) {

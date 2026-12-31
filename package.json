@@ -38,6 +38,7 @@
     "typescript": "^5.6.3"
   },
   "dependencies": {
-    "undici": "^6.29.2"
+    "undici": "^6.29.2",
+    "unpdf": "^3.1.1"
   }
 }

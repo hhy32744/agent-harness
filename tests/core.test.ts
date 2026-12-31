@@ -18,6 +18,7 @@ import {
 } from "../src";
 import type { ChatRequest, LLMClient, ToolDefinition } from "../src";
 import { startMockSite, type MockSite } from "../examples/mock-site";
+import { makeSimplePdf } from "./pdf-fixture";
 
 let site: MockSite | undefined;
 
@@ -267,8 +268,41 @@ test("web_fetch 用上下文里的 fetch：评测环境靠它走平台代理，�
   assert.match(msg.content, /proxied-hello/);
 });
 
-test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async () => {
-  const s = await getSite();
+test("web_fetch 识别 PDF 并抽取文本层，缓存后可按段读取", async () => {
+  const cache = new PageCache();
+  const fetchTool = createFetchUrlTool(cache);
+  const readTool = createWebReadTool(cache);
+  const scope = new Scope({ allowedTools: ["web_fetch", "web_read"] });
+  const pdf = makeSimplePdf(["Annual Report 2026", "Total Revenue 2025: 98765", "Net Profit 2026: 12345"]);
+  let calls = 0;
+  const stub = (async () => {
+    calls += 1;
+    return new Response(pdf as unknown as BodyInit, {
+      status: 200,
+      headers: { "content-type": "application/pdf" },
+    });
+  }) as unknown as typeof fetch;
+  const ctx = { scope, sessionId: "s", logger: () => {}, fetch: stub };
+
+  const first = await fetchTool.run({ url: "https://example.org/report.pdf" }, ctx);
+  assert.equal(first.isError, false);
+  const p1 = JSON.parse(first.content) as { isPdf: boolean; via: string; text: string; pdfPages: number };
+  assert.equal(p1.isPdf, true);
+  assert.equal(p1.via, "pdf");
+  assert.equal(p1.pdfPages, 1);
+  assert.match(p1.text, /Total Revenue 2025: 98765/);
+  assert.match(p1.text, /Net Profit 2026: 12345/);
+
+  const second = await fetchTool.run({ url: "https://example.org/report.pdf" }, ctx);
+  assert.equal(calls, 1);
+  assert.equal((JSON.parse(second.content) as { cached?: boolean }).cached, true);
+
+  const read = await readTool.run({ url: "https://example.org/report.pdf", offset: 0, limit: 500 }, ctx);
+  assert.equal(read.isError, false);
+  assert.match(read.content, /98765/);
+});
+
+test("web_fetch 抓取首页成功，extract_links 能抽出站内链接", async () => {  const s = await getSite();
   const session = new Session();
   const registry = new ToolRegistry().register(...webTools);
   const scope = Scope.crawler([new URL(s.baseUrl).hostname]);
